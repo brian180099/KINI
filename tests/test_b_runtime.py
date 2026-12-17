@@ -1,6 +1,9 @@
 import os
 import time
 from contextlib import closing
+from hashlib import sha256
+from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -8,7 +11,7 @@ from app.b_runtime import bounded, create_app, internal_app, settings
 from app.services.ai.privacy_gateway import PrivacyGateway
 from app.services.ai.recommendation_chain import enrich_with_ai
 from app.services.ai.openai_client import OpenAIClientError
-from scripts.b_synthetic_store import prepare
+from scripts.scenarios.b_synthetic_store import prepare
 
 
 @pytest.fixture
@@ -36,6 +39,185 @@ def login(client, name='synthetic-b', household=1):
 
 def payload(**changes):
     return {'household_id': 1, 'participant_ids': [1, 3], 'meal_type': 'dinner', **changes}
+
+
+def test_demo_account_login_resolves_only_a_single_authorized_household(store, monkeypatch):
+    from app.services import local_identity
+    from app.services.recommendation_repository import open_db
+
+    credentials = {'login_name': 'synthetic-b', 'password': 'synthetic-password-only'}
+    client = create_app().test_client()
+    assert client.post('/api/auth/login', json=credentials).status_code == 400
+
+    monkeypatch.setenv('KINI_B_DEMO_ACCOUNT_LOGIN', '1')
+    client = create_app().test_client()
+    assert b'window.KINI_DEMO_ACCOUNT_LOGIN=true' in client.get('/mobile').data
+    assert client.post('/api/auth/login', json={**credentials, 'household_id': None}).status_code == 400
+    assert client.post('/api/auth/login', json={**credentials, 'password': 'wrong'}).status_code == 401
+    response = client.post('/api/auth/login', json=credentials)
+    assert response.status_code == 200
+    assert response.json['household_id'] == 1
+    headers = {'Authorization': 'Bearer ' + response.json['access_token']}
+    assert client.get('/api/households/2/members', headers=headers).status_code == 403
+    other = client.post('/api/auth/login', json={**credentials, 'login_name': 'synthetic-b-other'})
+    assert other.status_code == 200
+    assert other.json['household_id'] == 2
+
+    with closing(open_db()) as db:
+        with db:
+            account = local_identity.authenticate_account(db, credentials['login_name'], credentials['password'])
+            db.execute('INSERT INTO account_households VALUES (?,?,?)', (account['id'], 2, 'owner'))
+        local_identity.create_account(db, 'no-household', credentials['password'])
+
+    assert client.post('/api/auth/login', json=credentials).status_code == 401
+    assert client.post('/api/auth/login', json={**credentials, 'login_name': 'no-household'}).status_code == 401
+    assert login(client)
+
+
+def test_demo_composition_flag_reaches_screen_only_when_enabled(store, monkeypatch):
+    monkeypatch.setenv('KINI_DB_CONTRACT', 'lg_kini_v2')
+    app = create_app()
+    client = app.test_client()
+    monkeypatch.setenv('KINI_DEMO_ALLOW_UNVERIFIED_COMPOSITION', '1')
+    assert b'window.KINI_DEMO_ALLOW_UNVERIFIED_COMPOSITION=true' in client.get('/').data
+    monkeypatch.delenv('KINI_DEMO_ALLOW_UNVERIFIED_COMPOSITION')
+    assert b'window.KINI_DEMO_ALLOW_UNVERIFIED_COMPOSITION=true' not in client.get('/').data
+
+
+def test_ingredient_images_serve_catalog_bytes_at_existing_inventory_urls(store, monkeypatch):
+    from app.services import ingredient_images
+
+    monkeypatch.setenv('KINI_DB_CONTRACT', 'lg_kini_v2')
+    app = create_app()
+    static = Path(app.static_folder) / 'images' / 'ingredients'
+    packaged = (static / 'onion.webp').read_bytes()
+    catalog = (static / 'carrot.webp').read_bytes()
+    catalog_only = (static / 'broccoli.webp').read_bytes()
+    onion = '/static/images/ingredients/onion.webp'
+    new_ingredient = '/static/images/ingredients/test-catalog-only.webp'
+    assert not (static / Path(new_ingredient).name).exists()
+    rows = {}
+    closed = []
+    transferred = []
+
+    def execute(query, params):
+        assert 'CASE WHEN pg_catalog.sha256(image_bytes)=?::bytea' in query
+        packaged_hash, path = params
+        data = rows.get(path)
+        if data is None:
+            return SimpleNamespace(fetchone=lambda: None)
+        result = None if sha256(data).digest() == packaged_hash else data
+        transferred.append(0 if result is None else len(result))
+        return SimpleNamespace(fetchone=lambda: {'image_bytes': result})
+
+    monkeypatch.setattr(ingredient_images, 'connect_postgres',
+                        lambda: SimpleNamespace(execute=execute, close=lambda: closed.append(True)))
+    with app.test_client() as client:
+        original = client.get(onion)
+        assert original.data == packaged
+        rows[onion] = memoryview(packaged)
+        matched = client.get(onion)
+        assert matched.status_code == 200
+        assert matched.data == packaged
+        assert client.get(onion, headers={'If-None-Match': matched.headers['ETag']}).status_code == 304
+        assert transferred == [0, 0]
+        rows.update({onion: memoryview(catalog), new_ingredient: memoryview(catalog_only)})
+        for path, expected in ((onion, catalog), (new_ingredient, catalog_only)):
+            image = client.get(path, headers={'If-None-Match': matched.headers['ETag']})
+            assert image.status_code == 200
+            assert image.mimetype == 'image/webp'
+            assert image.data == expected
+            assert client.get(path, headers={'If-None-Match': image.headers['ETag']}).status_code == 304
+        assert client.get('/static/images/ingredients/unknown.webp').status_code == 404
+        assert len(closed) == 8
+        assert client.get('/static/images/ingredients/credits.html').status_code == 200
+        assert len(closed) == 8
+        thumbnail_path = '/static/images/ingredient-thumbnails/onion.webp'
+        thumbnail = client.get(thumbnail_path)
+        assert thumbnail.status_code == 200 and thumbnail.data == packaged
+        assert thumbnail.cache_control.public and thumbnail.cache_control.max_age == 86400
+        assert client.get(thumbnail_path, headers={'If-None-Match': thumbnail.headers['ETag']}).status_code == 304
+        assert len(closed) == 8
+
+
+def test_lg_conversation_delete_dispatch_and_opt_in_screen(monkeypatch):
+    import app.b_runtime as runtime
+    monkeypatch.setenv('KINI_DB_CONTRACT','lg_kini_v2')
+    monkeypatch.setenv('KINI_VOICE_TEXT_STORAGE','1')
+    monkeypatch.setenv('KINI_VOICE_RETENTION_READY','1')
+    monkeypatch.setattr(runtime,'settings',lambda:('synthetic-fake','synthetic-sqlite',20))
+    calls=[]
+    monkeypatch.setattr(runtime,'bounded',lambda operation,args,budget:(calls.append((operation,args)) or ({'deleted':True},200)))
+    client=runtime.create_app().test_client()
+    assert 'window.KINI_VOICE_TEXT_STORAGE=true' in client.get('/mobile').text
+    sid='10000000-0000-4000-8000-000000000099'
+    assert client.delete('/api/recommendation-conversations/'+sid).json['deleted']
+    assert calls[-1][1][0]=='DELETE'
+    monkeypatch.delenv('KINI_VOICE_RETENTION_READY')
+    assert 'window.KINI_VOICE_TEXT_STORAGE=true' not in client.get('/mobile').text
+
+
+def test_lg_conversation_status_and_end_remain_available_during_inference(monkeypatch):
+    import app.b_runtime as runtime
+    monkeypatch.setenv('KINI_DB_CONTRACT','lg_kini_v2')
+    monkeypatch.setattr(runtime,'settings',lambda:('synthetic-fake','synthetic-sqlite',20))
+    sid='10000000-0000-4000-8000-000000000099'
+    path='/api/recommendation-conversations/'+sid+'/turns'
+    client=runtime.create_app().test_client()
+    def dispatch(operation,args,budget):
+        if args[0]=='POST' and b'refine' in args[3]:
+            assert client.post(path,json={'action':'refine'}).status_code==503
+            assert client.post(path,json={'action':'end'}).status_code==200
+            assert client.get('/api/recommendation-conversations/'+sid).status_code==200
+        return {'status':'synthetic'},200
+    monkeypatch.setattr(runtime,'bounded',dispatch)
+    assert client.post(path,json={'action':'refine'}).status_code==200
+
+
+def test_lg_conversation_confirmation_uses_recommendation_deadline(monkeypatch):
+    import app.b_runtime as runtime
+    monkeypatch.setenv('KINI_DB_CONTRACT','lg_kini_v2')
+    monkeypatch.setattr(runtime,'settings',lambda:('synthetic-fake','synthetic-sqlite',60))
+    deadlines=[]
+    monkeypatch.setattr(runtime,'bounded',lambda operation,args,budget:(deadlines.append(budget) or ({'status':'synthetic'},200)))
+    client=runtime.create_app().test_client()
+    path='/api/recommendation-conversations/10000000-0000-4000-8000-000000000099/turns'
+    assert client.post(path,json={'action':'refine'}).status_code==200
+    assert client.post(path,json={'action':'confirm'}).status_code==200
+    assert client.post('/api/recommendations',json={}).status_code==200
+    assert deadlines==[35,60,60]
+
+
+def test_voice_body_has_a_separate_limit_and_authenticated_scope(store):
+    app=internal_app('synthetic-fake')
+    calls=[]
+    app.config['B_STT_TRANSCRIBER']=lambda data:(calls.append(len(data)) or '20분으로')
+    client=app.test_client();headers=login(client)
+    rec=client.post('/api/recommendations',json=payload(),headers=headers).json
+    path=f"/api/recommendations/transcribe?request_id={rec['request_id']}"
+    result=client.post(path,headers=headers,data=b'x'*20000,content_type='audio/webm')
+    assert result.status_code==200 and calls==[20000]
+    assert client.post(path,headers=headers,data=b'x'*(2*1024*1024+1),content_type='audio/webm').status_code==413
+    assert client.post('/api/recommendations/refine',headers=headers,json={'text':'x'*20000}).status_code==413
+
+
+def test_voice_dispatch_forwards_binary_type_and_uses_a_fifteen_second_deadline(store,monkeypatch):
+    import app.b_runtime as runtime
+    monkeypatch.setenv('KINI_B_DEADLINE_SECONDS','35')
+    captured=[]
+    def fake(operation,args,budget):
+        captured.append((operation,args,budget))
+        return {'source_request_id':1,'transcript':'20분으로'},200
+    monkeypatch.setattr(runtime,'bounded',fake)
+    client=create_app().test_client()
+    result=client.post('/api/recommendations/transcribe?request_id=1',data=b'a'*20000,
+        content_type='audio/webm;codecs=opus',headers={'Authorization':'Bearer synthetic'})
+    assert result.status_code==200
+    operation,args,budget=captured[0]
+    assert operation=='http' and budget==15
+    assert args[2]=='request_id=1' and args[3]==b'a'*20000 and args[7]=='audio/webm;codecs=opus'
+    assert client.post('/api/recommendations',data=b'x'*20000,content_type='application/json').status_code==413
+    assert len(captured)==1
 
 
 def test_quantity_preview_and_capacity_use_b_household_boundary(store):
@@ -238,9 +420,11 @@ def test_wall_deadline_kills_worker(store):
 
 def test_deadline_has_bounded_headroom_below_client_wait(store, monkeypatch):
     from app.b_runtime import failure
-    monkeypatch.setenv('KINI_B_DEADLINE_SECONDS', '35')
-    assert settings()[2] == 35
-    for invalid in ('36', 'nan', '0'):
+    monkeypatch.setenv('KINI_B_DEADLINE_SECONDS', '60')
+    assert settings()[2] == 60
+    monkeypatch.setenv('KINI_B_DEADLINE_SECONDS', '90')
+    assert settings()[2] == 90
+    for invalid in ('91', 'nan', '0'):
         monkeypatch.setenv('KINI_B_DEADLINE_SECONDS', invalid)
         with pytest.raises(RuntimeError): settings()
     result = failure('deadline_exceeded')
@@ -383,6 +567,39 @@ def test_feedback_disabled_preserves_existing_readiness(store, monkeypatch):
     assert client.put('/api/meal-records/201/participants/3/feedback', json={}).status_code == 404
 
 
+@pytest.mark.parametrize('has_recipe', [True, False])
+def test_manre_readiness_checks_public_release_without_a_household(monkeypatch, has_recipe):
+    from app import b_runtime
+    from app.services import recommendation_repository
+
+    monkeypatch.setenv('KINI_DB_CONTRACT', 'lg_kini_v2')
+    monkeypatch.setenv('KINI_RECIPE_SOURCE', '10000recipe')
+    monkeypatch.setattr(b_runtime, 'settings', lambda: ('rules-only', 'postgres', 12))
+    monkeypatch.setattr(b_runtime.logging, 'disable', lambda level: None)
+
+    def execute(query, params=()):
+        if 'FROM sources.active_data_releases' in query:
+            assert params == ('10000recipe',)
+            return SimpleNamespace(fetchone=lambda: {
+                'release_id': 'synthetic-release', 'cache_version': 1,
+                'rights_status': 'approved', 'status': 'published',
+            })
+        if 'FROM public.recipes WHERE release_id=' in query:
+            assert params == ('synthetic-release',)
+            return SimpleNamespace(fetchone=lambda: (1,) if has_recipe else None)
+        return SimpleNamespace(fetchone=lambda: None)
+
+    connection = SimpleNamespace(execute=execute, close=lambda: None)
+    monkeypatch.setattr(recommendation_repository, 'connect', lambda: connection)
+    replies = []
+    b_runtime.child(SimpleNamespace(send=replies.append, close=lambda: None), 'ready', ())
+    body, status = replies[0]
+    if has_recipe:
+        assert status == 200 and body['status'] == 'ready'
+    else:
+        assert status == 503 and body['ai_error_code'] == 'recipe_catalog_unavailable'
+
+
 def test_feedback_enabled_missing_schema_is_unready_without_ddl(store, monkeypatch):
     import sqlite3
     monkeypatch.setenv('KINI_B_MEAL_FEEDBACK_ENABLED', '1')
@@ -394,7 +611,7 @@ def test_feedback_enabled_missing_schema_is_unready_without_ddl(store, monkeypat
 def test_feedback_bounded_put_approved_codes_and_missing_options(store, monkeypatch):
     from pathlib import Path
     from app.services.recommendation_repository import open_db
-    from scripts.setup_meal_feedback import install
+    from scripts.database.setup_meal_feedback import install
     monkeypatch.setenv('KINI_B_MEAL_FEEDBACK_ENABLED', '1')
     with closing(open_db()) as db:
         install(db)
@@ -490,3 +707,67 @@ def test_deployed_account_onboarding_keeps_token_scopes_separate(store):
     household_headers = {'Authorization': 'Bearer ' + household_login.json['access_token']}
     assert client.get(f'/api/households/{hid}/members', headers=household_headers).status_code == 200
     assert client.get('/api/households/1', headers=household_headers).status_code == 403
+
+
+def test_pre_cooking_research_and_ai_preview_share_gate_but_cache_remains_available(monkeypatch):
+    import app.b_runtime as runtime
+    monkeypatch.setenv('KINI_DB_CONTRACT','lg_kini_v2')
+    monkeypatch.setattr(runtime,'settings',lambda:('synthetic-fake','synthetic-sqlite',20))
+    path='/api/recommendations/10000000-0000-4000-8000-000000000099/pre-cooking-substitutions'
+    client=runtime.create_app().test_client()
+    def dispatch(operation,args,budget):
+        if args[0]=='POST' and b'suggest' in args[3]:
+            assert client.post(path,json={'stage':'verify'}).status_code==503
+            assert client.post(path,json={'stage':'cache'}).status_code==200
+            assert client.post(path+'/preview',json={}).status_code==503
+            assert client.post(path,json={'stage':'adapt'}).status_code==503
+        return {'status':'synthetic'},200
+    monkeypatch.setattr(runtime,'bounded',dispatch)
+    assert client.post(path,json={'stage':'suggest'}).status_code==200
+
+
+@pytest.mark.parametrize('final',[False,True])
+def test_worker_progress_keeps_original_deadline_and_only_reports_fixed_stage(monkeypatch,final):
+    import app.b_runtime as runtime
+    messages=[('recommendation_stage','candidate_loading'),
+              ('recommendation_stage','privacy_inspection'),
+              ('recommendation_stage','not-an-approved-stage')]
+    expected=({'status':'recommendations_available'},201,[])
+    if final: messages.append(expected)
+    waits=[]
+    class Pipe:
+        def poll(self,seconds):waits.append(seconds);return bool(messages)
+        def recv(self):return messages.pop(0)
+        def close(self):pass
+    class Process:
+        pid=None
+        def start(self):pass
+    class Context:
+        def Pipe(self,**kwargs):return Pipe(),Pipe()
+        def Process(self,**kwargs):return Process()
+    ticks=iter(i/10 for i in range(30))
+    monkeypatch.setattr(runtime.time,'monotonic',lambda:next(ticks))
+    monkeypatch.setattr(runtime.mp,'get_context',lambda kind:Context())
+    result=runtime.bounded('http',None,2)
+    assert all(a>=b for a,b in zip(waits,waits[1:])) and max(waits)<2
+    if final:assert result==expected
+    else:
+        value,status=result
+        assert status==504 and value['ai_error_code']=='deadline_exceeded'
+        assert value['processing_stage']=='privacy_inspection'
+        assert 'not-an-approved-stage' not in str(value)
+        assert value['recommendations']==[]
+
+
+def test_speech_startup_loads_only_when_enabled_and_failure_leaves_api_available(monkeypatch):
+    from app import b_runtime as runtime
+    from app.services.local_speech_worker import worker
+    calls=[]
+    monkeypatch.setattr(worker,'call',lambda *args,**kwargs:(calls.append((args,kwargs)) or True))
+    monkeypatch.delenv('KINI_PERSISTENT_SPEECH',raising=False)
+    assert runtime.warm_speech_at_startup() is False and calls==[]
+    monkeypatch.setenv('KINI_PERSISTENT_SPEECH','1')
+    assert runtime.warm_speech_at_startup() is True
+    assert calls==[(('warm',None),{'timeout':15})]
+    monkeypatch.setattr(worker,'call',lambda *args,**kwargs:(_ for _ in ()).throw(TimeoutError()))
+    assert runtime.warm_speech_at_startup() is False

@@ -1,4 +1,6 @@
 """Transient cooking dialogue. Never writes stock, meals, or conversation text."""
+from .cooking_capture import Capture
+from .cooking_context import CookingContext
 from typing import Literal
 import re
 
@@ -18,7 +20,9 @@ class DraftQuantity(StrictModel):
 class DialogueState(StrictModel):
     cooking_session_id: int = Field(gt=0)
     context_version: str = Field(min_length=64, max_length=64)
-    mode: Literal['listening', 'paused', 'ended'] = 'listening'
+    capture: Capture | None = None
+    conversation_context: CookingContext | None = None
+    mode: Literal['listening', 'paused', 'reviewing', 'ended'] = 'listening'
     step_index: int = Field(default=0, ge=0, le=1000)
     draft: list[DraftQuantity] = Field(default_factory=list, max_length=100)
     pending_ingredient_id: int | None = Field(default=None, gt=0)
@@ -35,7 +39,8 @@ class DialogueRequest(StrictModel):
     request_id: str = Field(min_length=1, max_length=80, pattern=r'^[A-Za-z0-9_-]+$')
     action: Literal['start', 'utterance', 'next', 'previous', 'repeat', 'details',
                     'pause', 'resume', 'end', 'interrupt', 'silence', 'complete',
-                    'confirm_change', 'reject_change']
+                    'confirm_change', 'reject_change', 'confirm_review', 'connection_gap']
+    purpose: Literal['guidance', 'change_tracking'] = 'guidance'
     text: str = Field(default='', max_length=500)
     state: DialogueState | None = None
 
@@ -66,7 +71,7 @@ COMMANDS = {
     'pause': ('일시정지', '잠깐멈춰', '잠깐멈춰줘', '좀쉬었다하자', '잠시쉬자', '잠깐만기다려줘'),
     'resume': ('다시시작', '다시시작해줘', '재개', '계속하자'),
     'end': ('대화종료', '대화끝내줘', '음성종료', '종료'),
-    'complete': ('조리완료', '요리끝났어', '요리다했어'),
+    'complete': ('조리완료', '조리끝났어', '조리다했어', '요리끝났어', '요리다했어'),
     'cancel_change': ('변경취소', '방금질문취소', '확인중인변경취소'),
 }
 NUMBER = r'(?:\d+(?:\.\d+)?|반|한|두|세|네)'
@@ -110,13 +115,16 @@ def _absolute_quantity(text, target, *, pending=False):
     return _quantity(body)
 
 
-def advance(context, request, *, select_step=None, interpret=None):
+def advance(context, request, *, select_step=None, interpret=None, interpret_capture=None, state_factory=DialogueState, quantity_factory=DraftQuantity):
     """Pure, replayable reducer. `context` is supplied by the authenticated API.
 
     State is an untrusted browser draft, not a confirmed server record. All
     later persistence must revalidate it under its own authenticated contract.
     """
-    state = request.state.model_copy(deep=True) if request.state else DialogueState(
+    if request.purpose == 'change_tracking':
+        from .cooking_capture import advance_capture
+        return advance_capture(context, request, state_factory=state_factory, select_step=select_step, interpret=interpret_capture)
+    state = request.state.model_copy(deep=True) if request.state else state_factory(
         cooking_session_id=context['session_id'], context_version=context['version'])
     if (state.cooking_session_id != context['session_id'] or
             state.context_version != context['version']):
@@ -264,7 +272,7 @@ def advance(context, request, *, select_step=None, interpret=None):
             reason = 'unit_confirmation_required'
             answer = '이 재료에 확인된 개수 단위가 없거나 입력 단위와 달라요. 재고 단위를 먼저 확인해 주세요.'
         else:
-            state.pending_ai_change = DraftQuantity(ingredient_id=target['ingredient_id'], quantity=quantity[0], unit=quantity[1])
+            state.pending_ai_change = quantity_factory(ingredient_id=target['ingredient_id'], quantity=quantity[0], unit=quantity[1])
             reason = 'ai_change_confirmation_required'
             answer = f"{target['name']}를 최종 {quantity[0]:g}{quantity[1]} 사용으로 이해했어요. 이렇게 변경할까요?"
     elif intent == 'cancel_change':
@@ -315,7 +323,7 @@ def advance(context, request, *, select_step=None, interpret=None):
                 reason = 'unit_confirmation_required'
                 answer = '현재 확인된 재고 단위와 달라 반영하지 않았어요. 재료의 개수 단위를 먼저 확인해 주세요.'
             else:
-                item = DraftQuantity(ingredient_id=target['ingredient_id'], quantity=quantity[0], unit=quantity[1])
+                item = quantity_factory(ingredient_id=target['ingredient_id'], quantity=quantity[0], unit=quantity[1])
                 state.draft = [entry for entry in state.draft if entry.ingredient_id != item.ingredient_id] + [item]
                 if len(state.draft) > 100:
                     raise ValueError('Too many draft ingredients')

@@ -9,6 +9,7 @@ import unicodedata
 from .freshness import assess_inventory
 from .ingredient_normalization import is_reviewed_alias, normalize_text
 from .meal_reporting import kst_today
+from .recipe_meal_roles import menu_role
 
 
 INGREDIENT_WEIGHT = re.compile(
@@ -16,6 +17,79 @@ INGREDIENT_WEIGHT = re.compile(
     r'(?P<amount>[0-9]{1,7}(?:\.[0-9]{1,6})?)\s*(?P<unit>kg|g)\s*(?(paren)\))',
     re.IGNORECASE,
 )
+COLD_STORAGE_TYPES = {"refrigerated", "frozen"}
+SECTION_LABELS = {"재료 구분 제목", "인분 안내 제목"}
+UNCONFIRMED_LINKS = ("연결 확인 필요", "기존 연결 확인 필요")
+
+
+def is_inventory_dessert(name, category=None):
+    """Defer sweets in inventory lists without changing personalized meal ranking."""
+    role = menu_role(category or '기타', name)
+    if role == 'dessert':
+        return True
+    # Some bakeries list pound cakes as bread. Keep savory breads in place.
+    return role in {'bread', 'other'} and any(word in name for word in (
+        '파운드', '구겔호프', '브라우니', '비스코티', '마카롱', '쇼콜라', '칙촉',
+        '카라멜', '캐러멜', '케잌', '다쿠아즈', '스콘', '티라미수', '도너츠', '만주', '만쥬',
+    ))
+
+
+def inventory_review_key(item, category=None):
+    """Prefer meals, then fewer gaps, then more usable ingredients."""
+    return (is_inventory_dessert(item['name'], category or item.get('category')),
+            len(item['missing']) + len(item['unverified']), -len(item['matched']))
+
+
+def grams_from_unit(quantity, unit):
+    factor = {"g": 1, "kg": 1000}.get(unit)
+    return Decimal(str(quantity)) * factor if quantity is not None and factor is not None else None
+
+
+def match_catalog_recipe_stock(lines, available, unknown_weight, *, scale=Decimal(1)):
+    needed = defaultdict(Decimal)
+    cold = {}
+    ambient = []
+    unknown_amount = set()
+    unverified = []
+    for line in lines:
+        status, storage = line["mapping_status"], line["storage_type"]
+        if status in SECTION_LABELS:
+            continue
+        label = line["ingredient_label"] or "이름 미확인 재료"
+        if status in UNCONFIRMED_LINKS or storage not in COLD_STORAGE_TYPES | {"ambient"}:
+            unverified.append(f"{label} 식자재 정보 확인 필요")
+            continue
+        if storage == "ambient":
+            ambient.append(label)
+            continue
+        ingredient_id = line["ingredient_id"]
+        cold[ingredient_id] = (label, storage)
+        amount = line["quantity_g"]
+        if amount is not None:
+            amount = Decimal(str(amount))
+        else:
+            amount = grams_from_unit(line["quantity"], line["unit"])
+        if amount and scale is not None:
+            needed[ingredient_id] += amount * scale
+        else:
+            unknown_amount.add(ingredient_id)
+
+    matched, missing = [], []
+    for ingredient_id, (label, storage) in cold.items():
+        if ingredient_id in unknown_amount:
+            unverified.append(f"{label} 필요량 확인 필요")
+            continue
+        amount = needed[ingredient_id]
+        stock = available.get(ingredient_id, 0)
+        if stock >= amount:
+            matched.append({"name": label, "needed_g": float(amount)})
+        elif ingredient_id in unknown_weight:
+            unverified.append(f"{label} 재고 중량 확인 필요")
+        else:
+            missing.append({"name": label, "storage_type": storage, "missing_g": float(amount - stock),
+                            "available_g": float(stock)})
+    return {"matched": matched, "missing": missing, "ambient": list(dict.fromkeys(ambient)),
+            "unverified": list(dict.fromkeys(unverified))}
 
 
 def _name_index(db):
@@ -112,9 +186,9 @@ def recipes_from_inventory(db, catalog, household_id):
         if match:
             category = 'needs_review' if match['missing'] or match['unverified'] else 'ready'
             result[category].append(match)
-    result['ready'].sort(key=lambda match: (-len(match['matched']), match['name'], match['external_id']))
-    result['needs_review'].sort(key=lambda match: (len(match['missing']) + len(match['unverified']),
-                                                  -len(match['matched']), match['name'], match['external_id']))
+    result['ready'].sort(key=lambda match: (is_inventory_dessert(match['name']), -len(match['matched']),
+                                            match['name'], match['external_id']))
+    result['needs_review'].sort(key=lambda match: (inventory_review_key(match), match['name'], match['external_id']))
     result['ready'] = result['ready'][:6]
     result['needs_review'] = result['needs_review'][:3]
     shown = result['ready'] + result['needs_review']

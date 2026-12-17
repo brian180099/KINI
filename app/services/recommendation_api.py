@@ -1,4 +1,5 @@
-﻿from contextlib import closing
+import os
+from contextlib import closing
 from datetime import datetime
 import json, sqlite3, tempfile, os
 from uuid import uuid4
@@ -30,12 +31,12 @@ api=Blueprint('recommendations',__name__)
 def postgres_supported_routes():
     # Do not expose private tables through legacy routes whose PostgreSQL
     # persistence/authorization has not been migrated and verified yet.
-    supported = {'privacy_capabilities', 'demo', 'get_members', 'create_recommendation',
+    supported = {'privacy_capabilities', 'demo', 'get_members', 'create_recommendation', 'dialogue_consent_update',
                  'get_recommendation', 'add_feedback', 'data_releases', 'data_release', 'data_quality_summary',
                  'create_session', 'cooking_create', 'cooking_get', 'cooking_change', 'cooking_complete',
                  'inventory_normalize', 'ingredient_search', 'cooking_question',
                  'substitution_candidates', 'substitution_apply', 'substitution_evidence',
-                 'family_meal_adjustments', 'meal_substitution_discovery', 'meal_substitution_preview'}
+         'family_meal_adjustments', 'meal_substitution_discovery', 'meal_substitution_preview', 'refine_recommendation', 'transcribe_recommendation', 'recommendation_speech'}
     if os.getenv('KINI_DB_BACKEND', 'sqlite').lower() == 'postgres' and request.endpoint.rsplit('.', 1)[-1] not in supported:
         return jsonify({'error': '이 API의 PostgreSQL 이전은 아직 완료되지 않았습니다.',
                         'status': 'not_implemented'}), 501
@@ -476,6 +477,101 @@ def create_recommendation():
         result = enrich_with_ai(conditions, result)
         result = persist_recommendation(db, conditions, result)
     return jsonify(result),201
+
+@api.post('/api/recommendations/transcribe')
+@errors
+def transcribe_recommendation():
+    scheme, _, token = request.headers.get('Authorization', '').partition(' ')
+    if scheme.lower()!='bearer' or not token.strip():
+        raise AuthenticationError('가구 세션이 필요합니다.')
+    # Raw audio body avoids multipart spooling to disk. Authenticate and scope
+    # the source request before reading the recording or invoking a model.
+    with closing(open_db()) as db:
+        authorize(db,token.strip())
+        if set(request.args)!={'request_id'} or len(request.args.getlist('request_id'))!=1:
+            raise ValueError('음성 요청 형식을 확인해 주세요.')
+        raw_id=request.args['request_id']
+        if not raw_id.isascii() or not raw_id.isdigit() or not 0<int(raw_id)<=9223372036854775807:
+            raise ValueError('추천 요청을 확인해 주세요.')
+        source_id=int(raw_id)
+        row=db.execute('SELECT household_id FROM recommendation_requests WHERE id=?',(source_id,)).fetchone()
+        if not row: return jsonify(error='추천 요청을 찾을 수 없습니다.'),404
+        authorize(db,token.strip(),household_id=row['household_id'])
+    if request.mimetype not in {'audio/webm','audio/mp4','audio/ogg','audio/wav','audio/x-wav','audio/mpeg'}:
+        raise ValueError('지원하는 음성 형식을 사용해 주세요.')
+    data=request.stream.read(2*1024*1024+1)
+    if not 0<len(data)<=2*1024*1024:
+        return jsonify(error='음성 데이터는 2MB 이하로 보내 주세요.'),413
+    try:
+        from .local_stt import transcribe_bytes_bounded
+        transcriber=current_app.config.get('B_STT_TRANSCRIBER') or transcribe_bytes_bounded
+        text=transcriber(data)
+        if not isinstance(text,str) or not 0<len(text.strip())<=1000:
+            raise ValueError('음성을 확인해 주세요.')
+        return jsonify(source_request_id=source_id,transcript=text.strip())
+    except TimeoutError:
+        return jsonify(status='transcription_unavailable',message='음성 인식 시간이 초과됐습니다. 기존 조건은 유지됩니다. 텍스트로 수정하거나 다시 시도해 주세요.'),504
+    except Exception:
+        return jsonify(status='transcription_unavailable',message='음성을 인식하지 못했습니다. 기존 조건은 유지됩니다. 텍스트로 수정하거나 다시 시도해 주세요.'),503
+
+
+@api.post('/api/recommendations/refine')
+@errors
+def refine_recommendation():
+    from .recommendation_refinement import RefinementRequest, refine, pending_base
+    obj = validated(RefinementRequest)
+    scheme, _, token = request.headers.get('Authorization', '').partition(' ')
+    if scheme.lower() != 'bearer' or not token.strip():
+        raise AuthenticationError('가구 세션이 필요합니다.')
+    with closing(open_db()) as db:
+        authorize(db, token.strip())
+        row = db.execute('SELECT household_id,request_json FROM recommendation_requests WHERE id=?',
+                         (obj.request_id,)).fetchone()
+        if not row:
+            return jsonify(error='추천 요청을 찾을 수 없습니다.'), 404
+        authorize(db, token.strip(), household_id=row['household_id'])
+        conditions = pending_base(json.loads(row['request_json']), obj.pending_conditions)
+    stored_consent = False
+    if os.getenv('KINI_DB_CONTRACT') == 'lg_kini_v2':
+        from .lg_kini_api import dialogue_consent
+        with closing(open_db()) as consent_db:
+            account_row = consent_db.execute('SELECT settings FROM kini_private.accounts WHERE id=?', (row['household_id'],)).fetchone()
+        stored_consent = dialogue_consent(dict(account_row) if account_row else {})
+    effective_consent = obj.external_dialogue_consent or stored_consent
+    if os.getenv('KINI_RECOMMENDATION_DIALOGUE_PROVIDER','local')=='openai' and not effective_consent:
+        return jsonify(code='dialogue_consent_required',error='대화 텍스트의 OpenAI 전달 안내를 확인하고 동의해 주세요.'),403
+    try:
+        result = refine(conditions, obj.text, prior_turns=obj.prior_turns,
+            parser=current_app.config.get('B_REFINEMENT_PARSER'),prior_answers=obj.prior_answers,
+            source_conditions=json.loads(row['request_json']),proposal_ready=obj.pending_conditions is not None,
+            awaiting_clarification=obj.awaiting_clarification,external_dialogue_consent=effective_consent)
+    except Exception:
+        return jsonify(status='refinement_unavailable',
+            message='조건을 해석하지 못했습니다. 기존 메뉴와 조건은 유지됩니다. 다시 말하거나 추천 조건을 직접 수정해 주세요.'), 503
+    return jsonify(source_request_id=obj.request_id, **result)
+
+
+@api.post('/api/recommendations/speech')
+@errors
+def recommendation_speech():
+    from .local_tts import synthesize_speech_bytes
+    import base64
+    data=request.get_json(silent=True)
+    if not isinstance(data,dict) or set(data)!={'request_id','text'}: raise ValueError('요청 형식을 확인해 주세요.')
+    if type(data['request_id']) is not int or not isinstance(data['text'],str) or not 0<len(data['text'])<=500: raise ValueError('음성 요청을 확인해 주세요.')
+    scheme,_,token=request.headers.get('Authorization','').partition(' ')
+    if scheme.lower()!='bearer' or not token.strip(): raise AuthenticationError('인증이 필요합니다.')
+    with closing(open_db()) as db:
+        authorize(db,token.strip())
+        row=db.execute('SELECT household_id FROM recommendation_requests WHERE id=?',(data['request_id'],)).fetchone()
+        if not row: return jsonify(error='추천 요청을 찾을 수 없습니다.'),404
+        authorize(db,token.strip(),household_id=row['household_id'])
+    try:
+        audio=(current_app.config.get('B_TTS_SYNTHESIZER') or synthesize_speech_bytes)(data['text'])
+        return jsonify(source_request_id=data['request_id'],audio_base64=base64.b64encode(audio).decode('ascii'),mime_type='audio/wav')
+    except Exception:
+        return jsonify(error='음성 안내를 생성하지 못했습니다. 다시 시도해 주세요.'),503
+
 
 @api.get('/api/recommendations/<int:request_id>')
 @errors

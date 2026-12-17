@@ -11,8 +11,8 @@ from app.b_runtime import internal_app
 from app.services import inventory_events
 from app.services.local_identity import login
 from app.services.recommendation_repository import open_db
-from modules.vision.kini_result_bridge import events_from_result
-from scripts.b_synthetic_store import prepare
+from vision.kini_result_bridge import events_from_result
+from scripts.scenarios.b_synthetic_store import prepare
 from test_live_flow import browser_page
 
 
@@ -45,7 +45,7 @@ def test_real_capture_confirm_loss_retry_reject_reconnect(tmp_path, monkeypatch,
     page = browser_page
     base = f'http://127.0.0.1:{server.server_port}'
     def sign_in():
-        page.get_by_label('로그인 이름', exact=True).fill('synthetic-vision-ui')
+        page.get_by_label('로그인 ID', exact=True).fill('synthetic-vision-ui')
         page.get_by_label('비밀번호', exact=True).fill('synthetic-password')
         page.get_by_role('button', name='로그인', exact=True).click()
         page.locator('body[aria-busy=false]').wait_for()
@@ -88,7 +88,8 @@ def test_real_capture_confirm_loss_retry_reject_reconnect(tmp_path, monkeypatch,
         incoming_result = json.loads((root / 'tests/fixtures/vision/real_incoming_9159259.json').read_text(encoding='utf-8'))
         with closing(open_db()) as db:
             incoming_event = inventory_events.ingest(db, token, events_from_result(incoming_result)[0])
-        page.get_by_role('button', name='재고 새로고침', exact=True).click()
+        page.locator('[data-view-link=home]:visible').first.click()
+        page.locator('[data-view-link=inventory]:visible').first.click()
         page.locator('body[aria-busy=false]').wait_for()
         page.get_by_role('button', name='재료·중량 확인', exact=True).click()
         page.get_by_label('확인한 표준 재료명', exact=True).fill('버터')

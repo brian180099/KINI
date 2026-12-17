@@ -1,43 +1,74 @@
+{% set voice_variant = request.args.get('voice_preview') %}
+{% set menu_voice_preview = voice_variant in ('menu', 'original') %}
 <!doctype html>
 <html lang="ko">
   <head>
+    {% if demo_allow_unverified_composition %}<script>window.KINI_DEMO_ALLOW_UNVERIFIED_COMPOSITION=true;</script>{% endif %}
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <meta name="theme-color" content="#f7f7ef" />
+    <meta name="theme-color" content="#eef0f4" />
     <meta name="apple-mobile-web-app-capable" content="yes" />
     <meta name="apple-mobile-web-app-status-bar-style" content="default" />
     <link rel="manifest" href="{{ url_for('static', filename='manifest.webmanifest') }}" />
     <title>KINI · 우리 가족의 영양사</title>
     <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}" />
     <link rel="stylesheet" href="{{ url_for('static', filename='scenario.css') }}" />
+    <link rel="stylesheet" href="{{ url_for('static', filename='mobile.css') }}" />
+    <link rel="stylesheet" href="{{ url_for('static', filename='family_setup.css') }}" />
+    {% if menu_voice_preview %}<link rel="stylesheet" href="{{ url_for('static', filename='menu_voice_preview.css') }}" />{% endif %}
   </head>
   <body>
     <a class="skip-link" href="#main-content">본문으로 건너뛰기</a>
-    <div class="app-shell" id="app-shell" data-device="{{ device_mode|default('auto') }}">
+    <div class="app-shell" id="app-shell" data-device="{{ device_mode|default('auto') }}" data-db-layout="{{ db_layout|default('legacy') }}">
       <header class="topbar">
         <a class="wordmark" href="#home" data-view-link="home" aria-label="KINI 홈">
-          <img src="{{ url_for('static', filename='images/kini-logo.png') }}" alt="" width="1969" height="799" />
+          <picture>
+            <source srcset="{{ url_for('static', filename='images/kini-logo.webp') }}" type="image/webp" />
+            <img src="{{ url_for('static', filename='images/kini-logo.png') }}" alt="" width="1969" height="799" decoding="async" />
+          </picture>
         </a>
-        <span class="tagline">우리 가족의 영양사</span>
+        <span class="tagline">AI 영양관리 파트너</span>
         <div class="header-actions">
           <span id="dataset-badge" class="badge" hidden>예시 데이터</span>
           <button type="button" id="household-settings" class="outline" data-view-link="profile">
             <span class="ui-icon icon-family" aria-hidden="true"></span>가족 관리
           </button>
-          <div class="device-switcher" id="device-switcher" role="group" aria-label="화면 버전">
+          <button type="button" id="home-settings" class="outline" aria-label="집 설정" hidden>
+            <span class="ui-icon icon-home" aria-hidden="true"></span>집 설정
+          </button>
+          <div class="device-switcher" id="device-switcher" role="group" aria-label="화면 버전" hidden>
             <button type="button" class="filter" data-device-choice="fridge" aria-pressed="false">냉장고 버전</button>
             <button type="button" class="filter" data-device-choice="mobile" aria-pressed="false">앱 버전</button>
           </div>
+          <button type="button" id="meal-reminder-menu" class="outline" aria-label="식사 알림" aria-haspopup="dialog" data-meal-reminder-check hidden>
+            <span class="ui-icon icon-bell" aria-hidden="true"></span>
+            <span id="meal-reminder-count" aria-hidden="true" hidden></span>
+          </button>
         </div>
       </header>
       <div class="app-layout">
         <nav class="sidebar" aria-label="주요 메뉴">
           <button class="nav-item active" type="button" data-view-link="home"><span class="ui-icon icon-home" aria-hidden="true"></span>홈</button>
           <button class="nav-item" type="button" data-view-link="inventory"><span class="ui-icon icon-inventory" aria-hidden="true"></span>식재료</button>
+          <button class="nav-voice" type="button" aria-label="음성 서비스" aria-describedby="voice-nav-phase" disabled>
+            <span class="ui-icon icon-mic" aria-hidden="true"></span>
+            <svg class="voice-speaker" aria-hidden="true" viewBox="0 0 24 24" width="25" height="25" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M11 4 5 9H2v6h3l6 5z" fill="currentColor"/>
+              <path d="M15 8a6 6 0 0 1 0 8M18 5a10 10 0 0 1 0 14"/>
+            </svg>
+            <span id="voice-nav-phase" role="status" aria-atomic="true"></span>
+          </button>
           <button class="nav-item" type="button" data-view-link="recommend"><span class="ui-icon icon-menu" aria-hidden="true"></span>메뉴 추천</button>
           <button class="nav-item" type="button" data-view-link="report"><span class="ui-icon icon-chart" aria-hidden="true"></span>영양 관리</button>
+          <aside id="voice-nav-reply" class="voice-nav-reply" role="status" hidden>
+            <strong>KINI</strong>
+            <p id="voice-nav-reply-text"></p>
+          </aside>
         </nav>
         <main class="content" id="main-content" tabindex="-1">
+          {% if menu_voice_preview %}
+          {% include 'menu_voice_preview.html' %}
+          {% else %}
           <section class="view active" data-view="home" data-root-view></section>
           <section class="view" data-view="inventory" data-root-view hidden></section>
           <section class="view" data-view="recommend" data-root-view hidden></section>
@@ -46,19 +77,28 @@
           <section class="view" data-view="recipe" data-parent-view="recommend" hidden></section>
           <section class="view" data-view="cook" data-parent-view="recommend" hidden></section>
           <section class="view" data-view="record" data-parent-view="recommend" hidden></section>
+          {% endif %}
         </main>
       </div>
     </div>
-    <dialog id="scenario-dialog" aria-labelledby="dialog-title">
+    <dialog id="scenario-dialog" class="scenario-dialog" aria-labelledby="dialog-title">
       <div class="dialog-heading">
         <h2 id="dialog-title"></h2>
         <button type="button" id="dialog-close" class="icon-button" aria-label="닫기">×</button>
       </div>
-      <div id="dialog-body"></div>
+      <div id="dialog-body" class="dialog-body"></div>
       <p id="dialog-error" class="scenario-warning" role="alert" hidden></p>
     </dialog>
+    {% if menu_voice_preview %}
+    <script src="{{ url_for('static', filename='menu_voice_preview.js') }}"></script>
+    {% else %}
     <script src="{{ url_for('static', filename='api_client.js') }}"></script>
     <script src="{{ url_for('static', filename='cooking_voice.js') }}"></script>
+    <script src="{{ url_for('static', filename='cooking_review.js') }}"></script>
+    <script src="{{ url_for('static', filename='reminder_voice.js') }}"></script>
+    <script src="{{ url_for('static', filename='ingredient_names.js') }}"></script>
+    <script src="{{ url_for('static', filename='family_setup.js') }}"></script>
     <script src="{{ url_for('static', filename='app.js') }}"></script>
+    {% endif %}
   </body>
 </html>

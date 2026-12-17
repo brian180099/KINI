@@ -1,7 +1,8 @@
-"""Isolated text-only B WSGI entrypoint; does not import app.main or load .env.
+"""Isolated B WSGI entrypoint; does not import app.main or load .env.
 
 One Gunicorn worker is required: its admission gate serializes model inference.
-Every admitted request runs in a disposable process, bounded by a wall deadline.
+Requests have wall deadlines; explicitly enabled read/refinement workers may
+reuse app processes while rechecking authentication for every request.
 """
 from contextlib import closing
 import logging
@@ -15,9 +16,17 @@ import time
 
 from flask import Flask, jsonify, request, render_template
 
+from .services.ingredient_images import ingredient_images
+from .thinq_demo import thinq_demo
+
 MODES = {'synthetic-fake', 'synthetic-ollama', 'real', 'rules-only'}
+READY_TIMEOUT_SECONDS = 30
+INSPECTOR_SETUP_SECONDS = 25
+VOICE_TRANSCRIBE_PATH = '/api/recommendations/transcribe'
+VOICE_SPEECH_PATH = '/api/recommendations/speech'
+VOICE_MAX_BYTES = 2*1024*1024
 ROUTES = {
-    ('POST', '/api/auth/login'), ('POST', '/api/recommendations'),
+    ('POST', '/api/auth/login'), ('POST', '/api/recommendations'), ('POST', '/api/recommendations/refine'), ('POST', VOICE_TRANSCRIBE_PATH), ('POST', VOICE_SPEECH_PATH),
     ('GET', '/api/members'), ('POST', '/api/meal-sessions'),
     ('POST', '/api/cooking-sessions'),
     ('GET', '/api/data/inventory'), ('GET', '/api/data/inventory/recipes'), ('POST', '/api/data/inventory/events'),
@@ -72,17 +81,44 @@ def feedback_enabled():
     return value == '1'
 
 
+def demo_account_login_enabled():
+    return (os.getenv('KINI_B_STORAGE') == 'synthetic-sqlite'
+            and os.getenv('KINI_B_DEMO_ACCOUNT_LOGIN') == '1')
+
+
 def failure(code):
     message = {
         'deadline_exceeded': '추천 처리 시간이 초과됐습니다. 선택한 가족과 조건은 유지됩니다. 다시 요청해 주세요.',
         'busy': '다른 AI 요청을 처리하고 있습니다. 잠시 후 다시 요청해 주세요.',
+        'recipe_catalog_unavailable': '승인된 활성 레시피 데이터를 확인해 주세요.',
     }.get(code, 'AI 연결 오류로 추천을 만들지 못했습니다. 잠시 후 다시 시도해 주세요.')
     return {'status': 'api_error', 'ai_error_code': code, 'recommendations': [],
             'excluded': [], 'excluded_candidates': [],
             'message': message}
 
 
+
+def operation_failure(value, path):
+    """Describe dispatcher failures in the feature the user actually requested."""
+    if not isinstance(value, dict) or value.get('status') != 'api_error':
+        return value
+    if path.startswith('/api/recommendation') or path.startswith('/api/meal-plans'):
+        return value
+    feature = next((label for prefix, label in (
+        ('/api/meal-reminders', '식사 알림'), ('/api/cooking-sessions', '조리'),
+        ('/api/reports', '영양 보고서'), ('/api/meal-records', '식사 기록'),
+        ('/api/fridges', '냉장고 사진'), ('/api/data/inventory', '식재료'),
+        ('/api/auth', '로그인'),
+    ) if path.startswith(prefix)), '요청')
+    message = (f'{feature} 처리 시간이 초과됐습니다. 잠시 후 다시 시도해 주세요.'
+               if value.get('ai_error_code') == 'deadline_exceeded' else
+               f'{feature} 처리를 완료하지 못했습니다. 잠시 후 다시 시도해 주세요.')
+    return {**value, 'message': message, 'error': message}
+
+
 def settings():
+    from app.services.ollama_options import shared_weights_enabled
+    shared_weights_enabled()  # Reject an invalid opt-in before serving requests.
     if os.getenv('KINI_RECOMMENDATION_PIPELINE', 'legacy') not in {'legacy', 'langchain'}:
         raise RuntimeError('Unknown recommendation pipeline')
     feedback_enabled()
@@ -120,15 +156,87 @@ def settings():
     if mode == 'real' and not all(os.getenv(key) for key in ('KINI_OPENAI_BUDGET_FILE', 'KINI_OPENAI_TEST_MAX_CALLS', 'KINI_OPENAI_TEST_MAX_USD')):
         raise RuntimeError('Explicit persistent OpenAI verification budget is required')
     budget = float(os.getenv('KINI_B_DEADLINE_SECONDS', '15'))
-    if not 1 <= budget <= 35:
-        raise RuntimeError('Deadline must be between 1 and 35 seconds; recommendation UI waits 40 seconds')
+    if not 1 <= budget <= 90:
+        raise RuntimeError('Deadline must be between 1 and 90 seconds')
     if any(os.getenv(key, '').lower() in {'1', 'true'} for key in
            ('LANGCHAIN_TRACING', 'LANGCHAIN_TRACING_V2', 'LANGSMITH_TRACING')):
         raise RuntimeError('External tracing must be disabled')
     return mode, storage, budget
 
 
-def internal_app(mode):
+def prime_inspector_at_startup():
+    """Run before Gunicorn accepts work; no profiles or external model calls."""
+    mode, _, _ = settings()
+    if mode == 'real' and os.getenv('KINI_RECOMMENDATION_PIPELINE','legacy') == 'langchain':
+        # Warm the exact synthetic frame used by Ready. Subsequent probes still
+        # require a fresh decision, but can reuse the model's public prefix.
+        try:
+            inspect_readiness()
+        except Exception:
+            raise RuntimeError('recommendation_inspector_startup_failed') from None
+
+
+def warm_speech_at_startup():
+    """Load installed local weights before serving, never a sample/user recording."""
+    if os.getenv('KINI_PERSISTENT_SPEECH') != '1': return False
+    from app.services.local_speech_worker import worker
+    try:
+        return worker.call('warm',None,timeout=15) is True
+    except Exception:
+        # Speech remains retryable; an optional model must not stop the API.
+        return False
+
+
+def inspect_readiness(*, timeout=INSPECTOR_SETUP_SECONDS):
+    from app.services.ai.runtime_inspector import OllamaPrivacyInspector
+    if os.getenv('KINI_RECOMMENDATION_PIPELINE', 'legacy') == 'langchain':
+        # Inspect one synthetic frame using the production encoder. Its public
+        # policy/schema prefix is also the one the next ranking request needs.
+        from app.services.ai.private_ranking import prepare_payload
+        prepare_payload(
+            {'meal_type': 'dinner', 'cook_time_limit_minutes': 20, 'purchase_allowed': False},
+            {'recommendations': [{
+                'cook_time_minutes': 20, 'stock_status': 'complete',
+                'nutrition_per_serving': {'energy_kcal': 500, 'protein_g': 20,
+                                          'carbohydrate_g': 60, 'fat_g': 20, 'sodium_mg': 300},
+                'ranking_facts': {'disliked_matches': 0, 'recent_meals_7d': 0},
+            }]},
+            OllamaPrivacyInspector(timeout=timeout),
+        )
+        return
+    # Probe the real wire contract. An arbitrary health-labelled
+    # object is not a valid AI request and can be rightly rejected.
+    probe = {'schema_version': 'ai-recommendation-v1', 'participant_count': 1,
+             'meal_type': 'dinner', 'cook_time_limit_minutes': 20,
+             'purchase_allowed': False, 'constraint_codes': [],
+             'validated_candidates': [{'candidate_code': 'candidate_1',
+                 'cook_time_minutes': 20, 'nutrition_per_serving': {'energy_kcal': 500},
+                 'recommendation_reason_codes': []}], 'excluded_reason_codes': []}
+    from app.services.ai.wire_schema import OutboundRecommendation
+    OutboundRecommendation.model_validate(probe)
+    inspector=OllamaPrivacyInspector(timeout=10)
+    if inspector.inspect(probe) is not True:
+        raise RuntimeError('inspector not ready')
+
+
+def warm_recommendation_dialogue_at_startup():
+    if os.getenv('KINI_RECOMMENDATION_DIALOGUE_PROVIDER','local')=='openai':
+        from app.services.recommendation_dialogue_worker import worker
+        worker.call(timeout=25)
+
+
+def warm_reads_at_startup():
+    if os.getenv('KINI_PERSISTENT_READS') != '1': return False
+    from app.services.read_request_worker import pool
+    try:
+        pool.warm(timeout=12)
+        return True
+    except Exception:
+        pool.close()
+        return False
+
+
+def internal_app(mode, *, authorize_speech=False):
     # Imports are lazy; no audio/video models are loaded for this text service.
     from app.services import recommendation_api as api
     from app.services.local_auth_api import api as auth
@@ -158,10 +266,28 @@ def internal_app(mode):
     app.config['B_AI_MODE'] = mode
     app.config['B_PRIVACY_GATEWAY'] = PrivacyGateway(inspector, required=True)
     app.config['B_AI_CLIENT'] = external
-    app.config['MAX_CONTENT_LENGTH'] = 16384
+    app.config['MAX_CONTENT_LENGTH'] = VOICE_MAX_BYTES
+    app.config['LOCAL_AUTH_AUTO_HOUSEHOLD'] = demo_account_login_enabled()
+    if authorize_speech:
+        app.config['B_STT_TRANSCRIBER'] = lambda data: '__authorized__'
+        app.config['B_TTS_SYNTHESIZER'] = lambda text: b'authorized'
+    from app.services.lg_kini_repository import enabled as lg_kini_enabled
+    if lg_kini_enabled():
+        from app.services.lg_kini_api import api as lg_api, signer
+        signer()  # Fail startup rather than silently use an unsigned session.
+        app.register_blueprint(lg_api)
+        @app.errorhandler(Exception)
+        def lg_failure(error):
+            from werkzeug.exceptions import HTTPException
+            if isinstance(error,HTTPException):
+                return jsonify(error='요청 경로와 형식을 확인해 주세요.'),error.code
+            return jsonify(error='DB 또는 AI 요청을 완료하지 못했습니다. 기존 내용은 유지됩니다.'),503
+        return app
 
     @app.before_request
     def identity_boundary():
+        if request.path != VOICE_TRANSCRIBE_PATH and len(request.get_data(cache=True)) > 16384:
+            return jsonify(error='요청 데이터가 너무 큽니다.'),413
         # These handlers enforce their own cookie/account-token scope. An account
         # token must never be interpreted as a household inventory session.
         if request.path in {'/api/auth/login', '/api/auth/session', '/api/auth/logout',
@@ -178,7 +304,7 @@ def internal_app(mode):
                 household = body.get('household_id', request.args.get('household_id', type=int))
                 if request.path == '/api/members' and type(household) is not int:
                     return jsonify({'error': '가구를 지정해 주세요.'}), 400
-                read_question = request.path in {'/api/chat', '/api/inventory/questions', '/api/inventory/usage-preview', '/api/meal-plans/adjustments', '/api/meal-plans/substitutions', '/api/meal-plans/substitutions/preview'} or bool(re.fullmatch(r'/api/cooking-sessions/[1-9][0-9]*/(?:questions|dialogue|substitutions(?:/evidence)?)', request.path))
+                read_question = request.path in {VOICE_TRANSCRIBE_PATH, VOICE_SPEECH_PATH, '/api/recommendations/refine', '/api/chat', '/api/inventory/questions', '/api/inventory/usage-preview', '/api/meal-plans/adjustments', '/api/meal-plans/substitutions', '/api/meal-plans/substitutions/preview'} or bool(re.fullmatch(r'/api/cooking-sessions/[1-9][0-9]*/(?:questions|dialogue|substitutions(?:/evidence)?)', request.path))
                 identity = authorize(db, token.strip(), household_id=household, write=request.method != 'GET' and not read_question)
                 match = re.fullmatch(r'/api/(recommendations|cooking-sessions)/([1-9][0-9]*)(?:/ingredients|/complete|/questions|/dialogue|/substitutions(?:/apply|/evidence)?)?', request.path)
                 resources = []
@@ -226,54 +352,74 @@ def internal_app(mode):
     return app
 
 
+def database_ready(storage):
+    from app.services.lg_kini_repository import enabled, recipe_source
+    from app.services.recommendation_repository import connect
+    if storage == 'synthetic-sqlite':
+        db = sqlite3.connect(Path(os.environ['KINI_DB_PATH']).as_uri() + '?mode=ro', uri=True)
+    else:
+        db = connect()
+    with closing(db):
+        lg_enabled = enabled()
+        if feedback_enabled() and not lg_enabled:
+            options_path = os.getenv('KINI_MEAL_FEEDBACK_OPTIONS_FILE')
+            if options_path:
+                from app.meal_feedback_app import load_feedback_options
+                load_feedback_options(options_path)
+            db.execute('SELECT record_id,member_id,status,taste,seasoning,difficulty,revision,updated_at FROM meal_feedback LIMIT 0')
+            if storage == 'postgres':
+                allowed = all(db.execute("SELECT has_table_privilege(current_user,'meal_feedback',?)", (privilege,)).fetchone()[0]
+                              for privilege in ('SELECT', 'INSERT', 'UPDATE'))
+                if not allowed:
+                    raise RuntimeError('Feedback runtime grants missing')
+        tables=('kini_private.accounts','kini_private.members','kini_private.recommendations','kini_private.cooking_sessions','public.recipes') if lg_enabled else (
+            'local_accounts','auth_sessions','account_households','members','recipes','recommendation_requests','cooking_sessions')
+        for table in tables:
+            db.execute(f'SELECT 1 FROM {table} LIMIT 1').fetchone()
+        if lg_enabled and recipe_source() == '10000recipe':
+            source = '10000recipe'
+            from app.services.lg_kini_catalog import LGPublicCatalog
+            release = LGPublicCatalog().pointer(db, source)
+            return bool(release and db.execute(
+                'SELECT 1 FROM public.recipes WHERE release_id=? LIMIT 1',
+                (release['release_id'],),
+            ).fetchone())
+    return True
+
+
+def dependencies_ready(mode, storage):
+    if mode in {'synthetic-fake', 'rules-only'}:
+        return database_ready(storage)
+    # These probes share no data. Keep the DB connection on its creating
+    # thread and both checks inside the same bounded worker and admission gate.
+    from concurrent.futures import ThreadPoolExecutor
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        inspection = executor.submit(inspect_readiness)
+        available = database_ready(storage)
+        inspection.result()
+        return available
+
+
 def child(pipe, operation, args):
     # Suppress third-party/Flask traceback, body, token and exception logging.
     logging.disable(logging.CRITICAL)
     try:
         mode, storage, _ = settings()
         if operation == 'ready':
-            from app.services.recommendation_repository import connect
-            if storage == 'synthetic-sqlite':
-                db = sqlite3.connect(Path(os.environ['KINI_DB_PATH']).as_uri() + '?mode=ro', uri=True)
-            else:
-                db = connect()
-            with closing(db):
-                if feedback_enabled():
-                    options_path = os.getenv('KINI_MEAL_FEEDBACK_OPTIONS_FILE')
-                    if options_path:
-                        from app.meal_feedback_app import load_feedback_options
-                        load_feedback_options(options_path)
-                    db.execute('SELECT record_id,member_id,status,taste,seasoning,difficulty,revision,updated_at FROM meal_feedback LIMIT 0')
-                    if storage == 'postgres':
-                        allowed = all(db.execute("SELECT has_table_privilege(current_user,'meal_feedback',?)", (privilege,)).fetchone()[0]
-                                      for privilege in ('SELECT', 'INSERT', 'UPDATE'))
-                        if not allowed:
-                            raise RuntimeError('Feedback runtime grants missing')
-                for table in ('local_accounts', 'auth_sessions', 'account_households', 'members',
-                              'recipes', 'recommendation_requests', 'cooking_sessions'):
-                    db.execute(f'SELECT 1 FROM {table} LIMIT 1').fetchone()
-            if mode not in {'synthetic-fake', 'rules-only'}:
-                from app.services.ai.runtime_inspector import OllamaPrivacyInspector
-                # Probe the real wire contract. An arbitrary health-labelled
-                # object is not a valid AI request and can be rightly rejected.
-                probe = {'schema_version': 'ai-recommendation-v1', 'participant_count': 1,
-                         'meal_type': 'dinner', 'cook_time_limit_minutes': 20,
-                         'purchase_allowed': False, 'constraint_codes': [],
-                         'validated_candidates': [{'candidate_code': 'candidate_1',
-                             'cook_time_minutes': 20, 'nutrition_per_serving': {'energy_kcal': 500},
-                             'recommendation_reason_codes': []}], 'excluded_reason_codes': []}
-                from app.services.ai.wire_schema import OutboundRecommendation
-                OutboundRecommendation.model_validate(probe)
-                if not OllamaPrivacyInspector(timeout=10).inspect(probe):
-                    raise RuntimeError('inspector not ready')
+            if not dependencies_ready(mode, storage):
+                pipe.send((failure('recipe_catalog_unavailable'), 503))
+                return
             pipe.send(({'status': 'ready', 'storage': storage, 'ai_mode': mode,
                         'required_inspector': 'disabled' if mode == 'rules-only' else 'fake' if mode == 'synthetic-fake' else 'ollama',
                         'external_ai': 'disabled' if mode == 'rules-only' else 'openai' if mode == 'real' else 'fake',
                         'synthetic_external_fault': os.getenv('KINI_B_SYNTHETIC_EXTERNAL_FAULT') or None}, 200))
         else:
-            method, path, query, body, authorization, cookie, secure = args
-            response = internal_app(mode).test_client(use_cookies=False).open(path + ('?' + query if query else ''),
-                method=method, data=body, content_type='application/json',
+            method, path, query, body, authorization, cookie, secure = args[:7]
+            content_type = args[7] if len(args)>7 else 'application/json'
+            app=internal_app(mode, authorize_speech=operation == 'speech_authorize')
+            app.config['B_RECOMMENDATION_PROGRESS'] = lambda stage: pipe.send(('recommendation_stage', stage))
+            response = app.test_client(use_cookies=False).open(path + ('?' + query if query else ''),
+                method=method, data=body, content_type=content_type,
                 base_url='https://localhost' if secure else 'http://localhost',
                 headers={'Authorization': authorization, 'Cookie': cookie})
             pipe.send((response.get_json(silent=True) or failure('invalid_response'), response.status_code,
@@ -289,15 +435,28 @@ def bounded(operation, args, budget):
     receiver, sender = context.Pipe(duplex=False)
     process = context.Process(target=child, args=(sender, operation, args), daemon=True)
     started = time.monotonic()
+    stage = None
     try:
         process.start()
         sender.close()
-        if receiver.poll(max(0, budget - (time.monotonic() - started))):
+        while receiver.poll(max(0, budget - (time.monotonic() - started))):
             try:
-                return receiver.recv()
+                result = receiver.recv()
             except EOFError:
                 return failure('worker_failed'), 503
-        return failure('deadline_exceeded'), 504
+            if isinstance(result, tuple) and len(result) == 2 and result[0] == 'recommendation_stage':
+                from app.services.recommendation_progress import STAGES
+                if isinstance(result[1], str) and result[1] in STAGES: stage = result[1]
+                # Progress never extends the original wall deadline.
+                if time.monotonic() - started >= budget: break
+                continue
+            return result
+        result = failure('deadline_exceeded')
+        if stage is not None:
+            from app.services.recommendation_progress import STAGES
+            result['processing_stage'] = stage
+            result['message'] += ' 지연 단계: ' + STAGES[stage] + '.'
+        return result, 504
     finally:
         if process.pid:
             if process.is_alive():
@@ -313,17 +472,43 @@ def bounded(operation, args, budget):
 def create_app():
     mode, storage, budget = settings()
     if storage == 'postgres':
-        from scripts.check_server_db import check
+        from scripts.ops.check_server_db import check
         check()  # A's read-only TLS/schema/migration/restricted-role gate.
+        if os.getenv('KINI_WARM_PUBLIC_RECIPES') == '1':
+            from app.services import recipe_search_snapshot, lg_kini_repository
+            if lg_kini_repository.enabled() and lg_kini_repository.recipe_source() == '10000recipe':
+                recipe_search_snapshot.start()
     app = Flask('kini_b_runtime', root_path=str(Path(__file__).resolve().parent))
-    app.config['MAX_CONTENT_LENGTH'] = 16384
+    from app.services.static_delivery import configure
+    deliver_static = configure(app)
+    app.register_blueprint(ingredient_images)
+    app.register_blueprint(thinq_demo)
+    app.config['MAX_CONTENT_LENGTH'] = VOICE_MAX_BYTES
     gate = threading.BoundedSemaphore(1)
+    from app.services import gpu_stt
+    gpu_endpoint = gpu_stt.configured_endpoint()
+    gpu_gate = threading.BoundedSemaphore(gpu_stt.SLOTS)
 
     @app.get('/')
     @app.get('/mobile')
     @app.get('/fridge')
     def screen():
-        return render_template('index.html', device_mode=request.path[1:] or 'auto')
+        page = render_template('index.html', device_mode=request.path[1:] or 'auto')
+        if budget > 60:
+            page=page.replace('<head>',f'<head><script>window.KINI_RECOMMENDATION_WAIT_MS={int((budget+10)*1000)};</script>',1)
+        from app.services.lg_kini_repository import enabled
+        if enabled():
+            page=page.replace('<head>','<head><script>window.KINI_DB_CONTRACT="lg_kini_v2";</script>',1)
+            if os.getenv('KINI_DEMO_ALLOW_UNVERIFIED_COMPOSITION') == '1':
+                page=page.replace('<head>','<head><script>window.KINI_DEMO_ALLOW_UNVERIFIED_COMPOSITION=true;</script>',1)
+            if os.getenv('KINI_RECOMMENDATION_DIALOGUE_PROVIDER','local')=='openai':
+                page=page.replace('<head>','<head><script>window.KINI_EXTERNAL_DIALOGUE=true;</script>',1)
+            from app.services.recommendation_conversations import enabled as voice_storage_enabled
+            if voice_storage_enabled():
+                page=page.replace('<head>','<head><script>window.KINI_VOICE_TEXT_STORAGE=true;</script>',1)
+        elif demo_account_login_enabled():
+            page = page.replace('<head>', '<head><script>window.KINI_DEMO_ACCOUNT_LOGIN=true;</script>', 1)
+        return page
 
     @app.get('/health/live')
     def live():
@@ -334,18 +519,29 @@ def create_app():
         if not gate.acquire(blocking=False):
             return jsonify(failure('busy')), 503
         try:
-            body, status = bounded('ready', None, 12)
+            body, status = bounded('ready', None, READY_TIMEOUT_SECONDS)
             return jsonify(body), status
         finally:
             gate.release()
 
-    @app.route('/api/<path:rest>', methods=['GET', 'POST', 'PUT', 'PATCH'])
+    @app.route('/api/<path:rest>', methods=['GET', 'POST', 'PUT', 'PATCH', 'DELETE'])
     def dispatch(rest):
-        if (request.method, request.path) not in ROUTES and not any(
+        from app.services.lg_kini_repository import enabled
+        from app.services.lg_kini_api import permitted_route
+        revised = enabled()
+        if revised and not permitted_route(request.method,request.path):
+            return jsonify(error='새 DB 계약에서 제공하지 않는 경로입니다.'),404
+        if not revised and (request.method, request.path) not in ROUTES and not any(
                 method == request.method and re.fullmatch(pattern, request.path)
                 for method, pattern in RESOURCE_ROUTES + (FEEDBACK_ROUTES if feedback_enabled() else ())):
             return jsonify({'error': '이 B 텍스트 배포에서 제공하지 않는 경로입니다.'}), 404
         body = request.get_data()
+        external_analysis = revised and request.path in {
+            '/api/external-meals/analyze', '/api/external-meals/identify', '/api/external-meals/catalog/identify',
+        }
+        reminder_audio=request.path=='/api/meal-reminders/voice/transcribe'
+        if request.path != VOICE_TRANSCRIBE_PATH and len(body)>(VOICE_MAX_BYTES if external_analysis or reminder_audio else 16384):
+            return jsonify(error='요청 데이터가 너무 큽니다.'),413
         try:
             query = request.query_string.decode('utf-8')
         except UnicodeDecodeError:
@@ -353,23 +549,99 @@ def create_app():
         # Model-bearing dialogue shares inference capacity with recommendations.
         # Explicit local controls remain available while inference is busy.
         needs_gate = request.method == 'POST' and (request.path in {
-            '/api/recommendations','/api/meal-plans/adjustments','/api/meal-plans/substitutions'} or
+            '/api/meal-reminders/voice/claim','/api/meal-reminders/voice/transcribe',
+            '/api/reports/period/weekly','/api/reports/period/monthly',
+            VOICE_TRANSCRIBE_PATH, VOICE_SPEECH_PATH, '/api/recommendations','/api/recommendations/refine','/api/meal-plans/adjustments','/api/meal-plans/substitutions',
+            '/api/external-meals/analyze','/api/external-meals/identify',
+            '/api/external-meals/catalog/identify','/api/external-meals/catalog/nutrition'} or
             bool(re.fullmatch(r'/api/cooking-sessions/[1-9][0-9]*/substitutions(?:/evidence)?',request.path)))
+        recommendation_execution = request.path == '/api/recommendations'
+        preparation_execution = revised and request.method == 'POST' and bool(re.fullmatch(r'/api/recommendations/[^/]+/preparation',request.path))
+        if revised and request.method=='POST' and re.fullmatch(r'/api/recommendation-conversations/[^/]+/turns',request.path):
+            data=request.get_json(silent=True)
+            needs_gate=not isinstance(data,dict) or data.get('action') not in {'cancel','end'}
+            recommendation_execution = isinstance(data,dict) and data.get('action') == 'confirm'
+        if revised and request.method=='POST' and re.fullmatch(r'/api/recommendations/[^/]+/pre-cooking-substitutions',request.path):
+            data=request.get_json(silent=True)
+            needs_gate=not isinstance(data,dict) or data.get('stage','cache') in {'suggest','verify','inspect','assess','adapt'}
+        if revised and request.method=='POST' and re.fullmatch(r'/api/recommendations/[^/]+/pre-cooking-substitutions/preview',request.path):
+            needs_gate=True  # A DB/cache choice may still need an AI recipe draft.
+        dialogue_path=(bool(re.fullmatch(r'/api/cooking-sessions/[^/]+/dialogue',request.path)) if revised else
+            bool(re.fullmatch(r'/api/cooking-sessions/[1-9][0-9]*/dialogue',request.path)))
         if (os.getenv('KINI_COOKING_LOCAL_AI', '0') == '1' and request.method == 'POST'
-                and re.fullmatch(r'/api/cooking-sessions/[1-9][0-9]*/dialogue', request.path)):
+                and dialogue_path):
             payload = request.get_json(silent=True)
             if isinstance(payload, dict) and payload.get('action') == 'utterance':
                 from app.services.cooking_dialogue import COMMANDS, compact
                 controls = {value for values in COMMANDS.values() for value in values}
                 controls.update({'네', '응', '맞아', '확인', '그렇게해', '그렇게해줘', '아니', '아니요', '취소', '적용하지마'})
                 needs_gate = not isinstance(payload.get('text'), str) or compact(payload['text']) not in controls
-        if needs_gate and not gate.acquire(blocking=False):
+        remote_stt = bool(gpu_endpoint and request.method == 'POST' and request.path == VOICE_TRANSCRIBE_PATH)
+        inference_gate = gpu_gate if remote_stt else gate
+        if needs_gate and not inference_gate.acquire(blocking=False):
             return jsonify(failure('busy')), 503
         try:
+            if revised and os.getenv('KINI_PERSISTENT_READS') == '1':
+                from app.services.read_request_worker import accepts, pool
+                read_args = (request.method, request.path, query, body,
+                    request.headers.get('Authorization', ''), request.headers.get('Cookie', ''),
+                    request.is_secure or request.headers.get('X-Forwarded-Proto') == 'https',
+                    request.content_type or 'application/json')
+                if accepts(read_args, allow_login=True):
+                    try:
+                        result = pool.call(read_args, timeout=budget)
+                        response = jsonify(result[0]); response.status_code = result[1]
+                        for cookie in result[2]: response.headers.add('Set-Cookie', cookie)
+                        return response
+                    except TimeoutError: return jsonify(failure('deadline_exceeded')), 504
+                    except RuntimeError: return jsonify(failure('dependency_unavailable')), 503
+            if request.path=='/api/recommendations/refine' and os.getenv('KINI_RECOMMENDATION_DIALOGUE_PROVIDER','local')=='openai':
+                from app.services.recommendation_dialogue_worker import worker
+                try:
+                    result=worker.call((request.method,request.path,query,body,
+                        request.headers.get('Authorization',''),request.headers.get('Cookie',''),
+                        request.is_secure or request.headers.get('X-Forwarded-Proto')=='https',
+                        request.content_type or 'application/json'),timeout=min(budget,20))
+                    response=jsonify(result[0]);response.status_code=result[1]
+                    for cookie in result[2]: response.headers.add('Set-Cookie',cookie)
+                    return response
+                except TimeoutError: return jsonify(failure('deadline_exceeded')),504
+                except RuntimeError: return jsonify(failure('dependency_unavailable')),503
+            if remote_stt or (os.getenv('KINI_PERSISTENT_SPEECH')=='1' and request.path in {VOICE_TRANSCRIBE_PATH,VOICE_SPEECH_PATH}):
+                import base64
+                from app.services.local_speech_worker import worker
+                started=time.monotonic()
+                args=(request.method,request.path,query,b'authorize' if request.path==VOICE_TRANSCRIBE_PATH else body,
+                    request.headers.get('Authorization',''),request.headers.get('Cookie',''),request.is_secure or
+                    request.headers.get('X-Forwarded-Proto')=='https',request.content_type or 'application/json')
+                try:
+                    if revised and os.getenv('KINI_PERSISTENT_READS') == '1':
+                        from app.services.read_request_worker import pool
+                        checked = pool.call(('speech_authorize', *args[1:]), timeout=min(8, budget))
+                    else:
+                        checked = bounded('speech_authorize', args, min(8, budget))
+                    if checked[1] != 200:
+                        return jsonify(checked[0]), checked[1]
+                    remaining=max(0,min(15,budget)-(time.monotonic()-started))
+                    if request.path==VOICE_TRANSCRIBE_PATH:
+                        if not 0<len(body)<=VOICE_MAX_BYTES: return jsonify(error='음성은 2MB 이하로 보내 주세요.'),413
+                        if remote_stt:
+                            text = gpu_stt.transcribe(gpu_endpoint, body, request.mimetype, remaining)
+                        else:
+                            text=worker.call('transcribe',body,timeout=remaining)
+                        if not isinstance(text,str) or not 0<len(text.strip())<=1000: raise ValueError()
+                        return jsonify(source_request_id=checked[0]['source_request_id'],transcript=text.strip())
+                    data=request.get_json()
+                    wav=worker.call('speak',data['text'],timeout=remaining)
+                    return jsonify(source_request_id=checked[0]['source_request_id'],audio_base64=base64.b64encode(wav).decode('ascii'),mime_type='audio/wav')
+                except TimeoutError: return jsonify(error='음성 처리 시간이 초과됐습니다. 기존 조건은 유지됩니다.'),504
+                except Exception: return jsonify(error='음성 처리를 완료하지 못했습니다. 다시 말씀해 주세요.'),503
             result = bounded('http', (request.method, request.path,
                 query, body, request.headers.get('Authorization', ''),
                 request.headers.get('Cookie', ''), request.is_secure or
-                request.headers.get('X-Forwarded-Proto') == 'https'), budget)
+                request.headers.get('X-Forwarded-Proto') == 'https', request.content_type or 'application/json'),
+                min(budget,15) if request.path in {VOICE_TRANSCRIBE_PATH,'/api/meal-reminders/voice/claim','/api/meal-reminders/voice/transcribe'} else
+                budget if recommendation_execution else min(budget,60) if preparation_execution and budget > 60 else min(budget,35))
             response = jsonify(result[0])
             response.status_code = result[1]
             for cookie in result[2] if len(result) > 2 else ():
@@ -377,13 +649,21 @@ def create_app():
             return response
         finally:
             if needs_gate:
-                gate.release()
+                inference_gate.release()
 
     @app.after_request
     def no_cache(response):
-        response.headers['Cache-Control'] = 'no-store'
+        if response.status_code >= 500 and response.is_json:
+            value = response.get_json(silent=True)
+            updated = operation_failure(value, request.path)
+            if updated is not value:
+                response.set_data(app.json.dumps(updated))
+        if request.endpoint != 'ingredient_images.packaged_thumbnail' or response.status_code not in (200, 304):
+            response.headers['Cache-Control'] = 'no-store'
+        if request.path in {'/api/fridges/latest-photos', '/api/fridges/unknown-objects', '/api/fridges/inventory-photos'}:
+            response.headers['Pragma'] = 'no-cache'
         response.headers['X-Content-Type-Options'] = 'nosniff'
-        return response
+        return deliver_static(response)
 
     @app.errorhandler(413)
     def too_large(_):

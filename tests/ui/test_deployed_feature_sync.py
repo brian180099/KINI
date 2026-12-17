@@ -20,12 +20,16 @@ def test_deployed_nutrition_filters_recipes_and_session(route, width):
         errors = []
         page.on('pageerror', lambda error: errors.append(type(error).__name__))
         page.goto(os.environ['KINI_LIVE_URL'] + route)
-        page.get_by_label('로그인 이름', exact=True).fill(credential['login_name'])
+        page.locator('input[autocomplete="username"]').fill(credential['login_name'])
         page.get_by_label('비밀번호', exact=True).fill(credential['password'])
         page.get_by_label('가구 ID', exact=True).fill(str(credential['household_id']))
         page.get_by_role('button', name='로그인', exact=True).click()
         page.locator('body[aria-busy=false]').wait_for()
         page.locator('[data-view-link=inventory]:visible').first.click()
+        page.locator('body[aria-busy=false]').wait_for()
+        detail = page.get_by_role('button', name='상세보기', exact=True)
+        if detail.is_visible():
+            detail.click()
         # Both reported ingredients must show facts and their measurement basis.
         for name in ('당근', '백미'):
             row = page.locator('[data-view=inventory] tr').filter(has_text=name).first
@@ -47,11 +51,12 @@ def test_deployed_nutrition_filters_recipes_and_session(route, width):
         page.locator('[data-view-link=recommend]:visible').first.click()
         page.get_by_role('button', name='조리법 보기').first.click()
         dialog = page.get_by_role('dialog')
-        dialog.get_by_role('heading', name='조리 순서', exact=True).wait_for()
-        assert dialog.locator('ol li').count() > 0
+        steps = dialog.locator('.recipe-steps > summary')
+        steps.click()
+        dialog.locator('.cooking-instructions li').first.wait_for()
         page.locator('#dialog-close').click()
         page.reload()
         page.locator('body[aria-busy=false]').wait_for()
-        assert not page.get_by_label('로그인 이름', exact=True).is_visible()
+        assert not page.locator('input[autocomplete="username"]').is_visible()
         assert not errors
         browser.close()

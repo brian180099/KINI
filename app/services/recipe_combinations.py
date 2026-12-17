@@ -21,6 +21,7 @@ FAMILIES = (
     ('salad', ('샐러드',)), ('stir_fry', ('볶음',)), ('grill', ('구이',)),
 )
 ALIASES = {
+    '칵테일새우': '새우', '손질새우': '새우',
     '스파게티': '파스타면', '스파게티면': '파스타면', '파스타면': '파스타면',
     'spaghetti': '파스타면', 'tofunoodles': '두부면',
     '멥쌀,백미,생것': '쌀', '멥쌀': '쌀', '백미': '쌀',
@@ -42,7 +43,14 @@ def canonical(value):
 
 
 def family(title):
-    return next((code for code,terms in FAMILIES if any(t in title for t in terms)),None)
+    # Finished-dish suffixes take precedence over an ingredient such as kimchi.
+    if re.search(r'(?:전|부침개|팬케이크)\s*$',title):return 'pancake'
+    if re.search(r'라떼\s*$',title):return 'latte'
+    if re.search(r'조림\s*$',title):return 'braise'
+    found=next((code for code,terms in FAMILIES if any(t in title for t in terms)),None)
+    if found:return found
+    if '만두' in title:return 'dumpling'
+    return None
 
 
 @dataclass(frozen=True)

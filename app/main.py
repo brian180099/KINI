@@ -11,17 +11,21 @@ from werkzeug.utils import secure_filename
 from app.services.errors import ServiceError
 from app.services.fact_responder import fact_answer
 from app.services.food_safety import nutrition_for_food, recipes_for_inventory
+from app.services.ingredient_images import ingredient_images
 from app.services.inventory import inventory_context, load_inventory, matching_items
 from app.services.local_stt import transcribe_audio
 from app.services.local_tts import OUTPUT_DIR, synthesize_speech
 from app.services.ollama import ask_ollama, configured_model
 from app.services.response_policy import FALLBACK_REPLY, enforce_response_policy
+from app.thinq_demo import thinq_demo
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 load_dotenv(PROJECT_ROOT / ".env")
 
 app = Flask(__name__)
+app.register_blueprint(ingredient_images)
+app.register_blueprint(thinq_demo)
 app.config["MAX_CONTENT_LENGTH"] = 25 * 1024 * 1024
 # Keep the page template in sync with static assets during local UI edits.
 app.config["TEMPLATES_AUTO_RELOAD"] = True
@@ -82,6 +86,11 @@ def _answer_question(question: str) -> dict[str, object]:
 def index():
     device_mode = {"/fridge": "fridge", "/mobile": "mobile"}.get(request.path, "auto")
     return render_template("index.html", model=configured_model(), device_mode=device_mode)
+
+
+@app.get("/voice-test")
+def voice_test():
+    return render_template("voice_test.html")
 
 
 @app.get("/api/inventory")
@@ -200,6 +209,14 @@ if os.getenv('KINI_B_MEAL_FEEDBACK_ENABLED', '0') == '1':
         SqlFeedbackStore().transaction,
         options=load_feedback_options(os.environ['KINI_MEAL_FEEDBACK_OPTIONS_FILE']),
     )))
+
+
+from app.services.lg_kini_repository import enabled as lg_kini_enabled
+if lg_kini_enabled():
+    # Both entry points use the same bounded UUID/JSON adapter. Never expose
+    # the legacy demo routes when the revised contract is explicitly selected.
+    from app.b_runtime import create_app
+    app = create_app()
 
 
 if __name__ == "__main__":

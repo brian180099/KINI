@@ -2,6 +2,10 @@
 from pydantic import BaseModel, Field, ConfigDict, model_validator
 from typing import Literal
 from .quantity_models import QuantityInput
+from .recipe_cuisine import Cuisine
+from .recommendation_conditions import IngredientRule
+
+IngredientName = Annotated[str, Field(strict=True, min_length=1, max_length=60, pattern=r'^[가-힣A-Za-z][가-힣A-Za-z ·()\-]*$')]
 
 class RecommendationRequest(BaseModel):
     household_id: int = Field(gt=0)
@@ -10,7 +14,38 @@ class RecommendationRequest(BaseModel):
     cook_time_limit_minutes: Optional[int] = Field(default=None,gt=0)
     purchase_allowed: bool = False
     desired_menu: Optional[str] = None
+    cuisine: Cuisine | None = None
+    ingredient_preferences: list[IngredientRule] = Field(default_factory=list, max_length=20)
     excluded_ingredients: List[str] = Field(default_factory=list)
+    required_ingredients: list[IngredientName] = Field(default_factory=list, max_length=20)
+    featured_ingredients: list[IngredientName] = Field(default_factory=list, max_length=20)
+    nutrition_focus: list[Literal['higher_protein','higher_fiber','lower_sodium','lower_carbohydrate']] = Field(default_factory=list, max_length=4)
+
+    @model_validator(mode='after')
+    def required_ingredient_conditions(self):
+        from .recipe_combinations import canonical
+        names = [canonical(name) for name in self.required_ingredients]
+        if any(not name for name in names) or len(names) != len(set(names)):
+            raise ValueError('필수 재료는 중복 없이 입력해 주세요.')
+        featured=[canonical(name) for name in self.featured_ingredients]
+        if any(not name for name in featured) or len(featured)!=len(set(featured)):
+            raise ValueError('주재료는 중복 없이 입력해 주세요.')
+        self.required_ingredients=[*self.required_ingredients,
+            *(label for label,name in zip(self.featured_ingredients,featured) if name not in names)]
+        names=[canonical(name) for name in self.required_ingredients]
+        if len(names)>20: raise ValueError('필수 재료는20개 이내로 입력해 주세요.')
+        if set(names) & {canonical(name) for name in self.excluded_ingredients}:
+            raise ValueError('같은 재료를 필수 포함과 제외로 함께 지정할 수 없습니다.')
+        preference_names = [canonical(rule.name) for rule in self.ingredient_preferences]
+        excluded = {canonical(name) for name in self.excluded_ingredients}
+        if len(set(preference_names)) != len(preference_names) or set(preference_names) & excluded:
+            raise ValueError('우선 활용·선택 재료가 중복되거나 제외 조건과 충돌합니다.')
+        if any(rule.role == 'exclude' or (rule.role != 'optional' and rule.priority is None)
+               or (rule.role == 'required' and canonical(rule.name) not in names)
+               or (rule.role == 'main' and canonical(rule.name) not in featured)
+               for rule in self.ingredient_preferences):
+            raise ValueError('우선 활용·선택 재료의 형식을 확인해 주세요.')
+        return self
     excluded_recipe_ids: List[int] = Field(default_factory=list)
     excluded_catalog_recipe_ids: List[Annotated[str, Field(min_length=1, max_length=128)]] = Field(default_factory=list, max_length=200)
 

@@ -12,7 +12,7 @@ import re
 import time
 from pathlib import Path
 from urllib.parse import urlsplit
-from uuid import UUID
+from .catalog_identities import release_id
 from .integrations.cache import MemoryCache,RedisCache,DisabledCache,CacheUnavailable
 
 SOURCES=frozenset(('mfds_recipe','mfds_nutrition','10000recipe'))
@@ -26,7 +26,7 @@ def cache_key(source,release,version,kind,external_id):
     if source not in SOURCES or kind not in ('food','recipe') or not re.fullmatch(r'[A-Za-z0-9_.-]{1,128}',external_id):
         raise ValueError('허용된 공개 자료 ID가 필요합니다.')
     if type(version) is not int or version<1: raise ValueError('잘못된 캐시 버전입니다.')
-    release=str(UUID(release))
+    release=release_id(release)
     format_version = 'v2' if kind == 'recipe' else 'v1'
     return f'kini:{format_version}:public:{source}:{release}:cv{version}:{kind}:{external_id}'
 
@@ -61,14 +61,21 @@ class ReadResult:
     backend:str
 
 
-def _recipe_image_url(url):
+RECIPE_IMAGE_HOSTS = {
+    'mfds_recipe': 'www.foodsafetykorea.go.kr',
+    '10000recipe': 'recipe1.ezmember.co.kr',
+}
+
+
+def _recipe_image_url(url, *, source='mfds_recipe'):
     if not isinstance(url, str) or not url or len(url) > 2048 or '\\' in url or any(ord(char) <= 32 for char in url):
         return None
+    host = RECIPE_IMAGE_HOSTS.get(source) if isinstance(source, str) else None
     try:
         parts = urlsplit(url)
     except ValueError:
         return None
-    if parts.scheme not in ('http', 'https') or parts.netloc.lower() != 'www.foodsafetykorea.go.kr' or not parts.path:
+    if parts.scheme not in ('http', 'https') or parts.netloc.lower() != host or not parts.path:
         return None
     return parts._replace(scheme='https', fragment='').geturl()
 
@@ -89,7 +96,7 @@ def _validate(value):
     if not isinstance(value,dict) or value.get('kind') not in ('food','recipe'): raise ValueError('공개 자료 형식 오류')
     if value['kind'] == 'recipe' and 'image_url' in value:
         image = value['image_url']
-        if not image or _recipe_image_url(image) != image:
+        if not image or _recipe_image_url(image, source=value.get('source')) != image:
             raise ValueError('공개 레시피 이미지 주소 오류')
         recipe.add('image_url')
     if value['kind'] == 'recipe' and 'estimated_cook_time_minutes' in value:
@@ -102,7 +109,7 @@ def _validate(value):
     cache_key(value['source'],value['release_id'],value['cache_version'],value['kind'],value['external_id'])
     if not isinstance(value['name'],str): raise ValueError('이름 형식 오류')
     nutrients=value['nutrients'] if value['kind']=='food' else value['nutrition']
-    if not isinstance(nutrients,dict) or not set(nutrients)<=NUTRIENTS: raise ValueError('영양 필드 오류')
+    if not isinstance(nutrients,dict) or not set(nutrients)<=NUTRIENTS|{'fiber_g'}: raise ValueError('영양 필드 오류')
     for item in nutrients.values():
         amount=item if value['kind']=='food' else item.get('amount') if isinstance(item,dict) else None
         if type(amount) not in (float,int) or not math.isfinite(amount) or amount<0: raise ValueError('영양 수치 오류')
@@ -264,5 +271,9 @@ def _service(backend,url,catalog_backend='app'):
 
 
 def service():
+    from .lg_kini_repository import enabled
+    if enabled():
+        from .lg_kini_catalog import LGPublicCatalog
+        return LGPublicCatalog()
     return _service(os.getenv('KINI_CACHE_BACKEND','memory'),os.getenv('REDIS_URL','redis://127.0.0.1:6379/0'),
                     os.getenv('KINI_PUBLIC_CATALOG_BACKEND','app'))

@@ -51,16 +51,19 @@ def test_original_views_and_controls_remain_available(client):
     assert set(page.links) == set(page.root_views)
     assert len(page.ids) == len(set(page.ids))
     assert {"scenario-dialog", "main-content", "household-settings"} <= set(page.ids)
-    assert page.scripts == ["/static/api_client.js", "/static/cooking_voice.js", "/static/app.js"]
-    assert page.styles == ["/static/style.css", "/static/scenario.css"]
+    assert page.scripts == [
+        "/static/api_client.js", "/static/cooking_voice.js", "/static/cooking_review.js",
+        "/static/reminder_voice.js", "/static/ingredient_names.js", "/static/family_setup.js", "/static/app.js",
+    ]
+    assert page.styles == ["/static/style.css", "/static/scenario.css", "/static/mobile.css", "/static/family_setup.css"]
 
 
 def test_all_scenario_assets_are_served_and_no_external_services_are_embedded(client):
     html = client.get("/").get_data(as_text=True)
-    for name in ("scenario_demo.js", "api_client.js", "cooking_voice.js", "app.js", "scenario.css", "style.css"):
+    for name in ("scenario_demo.js", "api_client.js", "cooking_voice.js", "ingredient_names.js", "app.js", "scenario.css", "style.css"):
         assert client.get(f"/static/{name}").status_code == 200
     for forbidden in ("api.openai.com", "supabase.co", "cdn.", "TAVILY_API_KEY"):
         assert forbidden not in html
-    assert "우리 가족의 영양사" in html
+    assert '<span class="tagline">AI 영양관리 파트너</span>' in html
     assert "scenario_demo.js" not in html
     assert "시금치 두부 달걀국" not in html
