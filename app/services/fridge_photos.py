@@ -86,6 +86,7 @@ def frame_unknowns(account, fridge, frame):
         identity = json.dumps(['kini-vision', account, fridge, capture, str(oid)], ensure_ascii=False)
         yield str(uuid5(NAMESPACE_URL, identity)), {
             'fridge_id': fridge, 'bucket': item.get('bucket', frame.get('bucket')), 'path': path,
+            'needs_name': item.get('needs_name') is True,
             'capture': capture, 'image': item.get('image'), 'captured_at': frame.get('captured_at')}
 
 
@@ -424,7 +425,7 @@ def change_queue(repo, key, item, action, path=None, *, lot_id=None):
     return expired
 
 
-def register_object(repo, key, item, ingredient_id, quantity, unit, *, custom_name=None):
+def register_object(repo, key, item, ingredient_id, quantity, unit, *, custom_name=None, package_capacity=None):
     from .lg_kini_cooking import receive_inventory
     # Copy before locking stock. Deferred photos already have a durable private copy.
     uploaded = None
@@ -435,7 +436,8 @@ def register_object(repo, key, item, ingredient_id, quantity, unit, *, custom_na
             logging.getLogger(__name__).warning('Inventory photo copy unavailable')
     try:
         result = receive_inventory(repo, key, ingredient_id, quantity, None, unit=unit,
-                                   source_fridge_id=item['fridge_id'], photo_path=uploaded, custom_name=custom_name)
+                                   source_fridge_id=item['fridge_id'], photo_path=uploaded, custom_name=custom_name,
+                                   **({'package_capacity': package_capacity} if package_capacity else {}))
         if result and result.pop('used_upload', False):
             uploaded = None
         return result

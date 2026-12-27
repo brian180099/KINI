@@ -22,7 +22,7 @@ from typing import Annotated,Literal
 from werkzeug.security import check_password_hash, generate_password_hash
 
 from .lg_kini_ids import entity_id
-from .lg_kini_repository import Repository, EntityID, uid, obj, number, recipe_source, CONTRACT
+from .lg_kini_repository import Repository, EntityID, uid, obj, number, recipe_source, recipe_ingredient_ids, CONTRACT
 from .lg_kini_repository import profile as stored_profile
 from .recommendation_models import RecommendationRequest, FamilyMealRequest, DiscoveryRequest, DiscoveryPreviewRequest
 from .recommendation_conditions import compact_conditions
@@ -44,14 +44,15 @@ def meal_service_no_cache(response):
                             'lg_kini_v2.profile_save', 'lg_kini_v2.deletion_preview',
                             'lg_kini_v2.deletion_confirm','lg_kini_v2.restoration_offers',
                             'lg_kini_v2.restoration_respond', 'lg_kini_v2.fridge_latest_photos',
-                            'lg_kini_v2.fridge_unknown_objects', 'lg_kini_v2.fridge_inventory_photos'}:
+                            'lg_kini_v2.fridge_unknown_objects', 'lg_kini_v2.fridge_inventory_photos',
+                            'lg_kini_v2.inventory_question', 'lg_kini_v2.transcribe', 'lg_kini_v2.speech'}:
         response.headers['Cache-Control'] = 'no-store'
         response.headers['Pragma'] = 'no-cache'
     return response
 
 
 COOKIE='kini_household_session'
-from .private_ids import uuid_id, inventory_item_id, inventory_event_id, cooking_id
+from .private_ids import uuid_id, inventory_item_id, inventory_event_id, cooking_id, recommendation_id
 UUIDString=Annotated[str,BeforeValidator(uuid_id)]
 CookingID=Annotated[str,BeforeValidator(cooking_id)]
 OpaqueId=Annotated[str,Field(pattern=r'^[A-Za-z0-9_:.-]{1,160}$')]
@@ -229,7 +230,11 @@ def scoped(fn):
     def wrapper(*args,**kwargs):
         try:
             with closing(open_db()) as db:
+                if fn.__name__ == 'prepare_recommendation' and getattr(db, 'is_postgres', False):
+                    db.execute('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY')
                 account=identity(db); repo=Repository(db,account['id'])
+                if fn.__name__ in {'recommendations', 'conversation_turn'}:
+                    repo.prepared_history = current_app.config.pop('B_PREPARED_HISTORY', None)
                 # This snapshot belongs only to this authenticated request.
                 if request.method == 'GET':
                     repo.account_settings = obj(account.get('settings'))
@@ -306,7 +311,9 @@ def fridge_unknown_objects(repo, account):
     if request.method == 'GET':
         if not request.args:
             items = unknown_objects(repo)
+            needs_name = {k: v.get('needs_name') is True and not v.get('deferred') for k, v in items.items()}
             return jsonify(objects=list(items), shared=shared_queue(repo),
+                           needs_name=needs_name, new_unknown_count=sum(needs_name.values()),
                            captured_at={k: v.get('captured_at') for k, v in items.items()},
                            deferred=[k for k, v in items.items() if v.get('deferred')])
         if set(request.args) != {'photo'} or len(request.args.getlist('photo')) != 1:
@@ -332,7 +339,7 @@ def fridge_unknown_objects(repo, account):
         return jsonify(status='deferred' if data['action'] == 'defer' else 'dismissed')
     if set(data) == {'object_id', 'name', 'count'} and type(data['count']) is int:
         quantity, unit = Decimal(data['count']), '개'
-    elif set(data) == {'object_id', 'name', 'quantity', 'unit'}:
+    elif set(data) - {'package_capacity'} == {'object_id', 'name', 'quantity', 'unit'}:
         unit = data['unit']
         quantity = inventory_amount(data['quantity'], unit)
     else:
@@ -349,7 +356,8 @@ def fridge_unknown_objects(repo, account):
     from .lg_kini_cooking import inventory_label_id
     ingredient_id = inventory_label_id(repo, name)
     result = register_object(repo, data['object_id'], item, ingredient_id,
-                             quantity, unit, custom_name=None if ingredient_id else name)
+                             quantity, unit, custom_name=None if ingredient_id else name,
+                             **inventory_capacity(data, unit))
     if result is None:
         return jsonify(error='이미 다른 내용으로 등록된 물건이에요.'), 409
     return jsonify(result)
@@ -580,6 +588,23 @@ def members(repo,account,household_id=None):
     return jsonify(members=repo.members(include_feature_consents=True))
 
 
+@api.post('/api/recommendations/prepare')
+@scoped
+def prepare_recommendation(repo, account):
+    from .recommendation_preparation import prepare_history
+    data = payload()
+    ids = data.get('participant_ids')
+    if (set(data) != {'household_id', 'participant_ids'} or not isinstance(ids, list)
+            or not 1 <= len(ids) <= 8 or len({entity_id(i) for i in ids}) != len(ids)):
+        raise ValueError()
+    if entity_id(data['household_id']) != repo.account_id:
+        raise PermissionError()
+    if not current_app.config.get('B_PREPARING_RECOMMENDATION'):
+        return jsonify(prepared=False)
+    current_app.config['B_PREPARED_HISTORY'] = prepare_history(repo, ids)
+    return jsonify(prepared=True)
+
+
 @api.post('/api/recommendations')
 @scoped
 def recommendations(repo,account):
@@ -596,15 +621,21 @@ def publish_recommendation(repo,conditions, *, request_key=None, result_limit=No
     result=recommend(repo,conditions,only_recipe_id=conditions.get('inventory_recipe_external_id'),result_limit=result_limit)
     recommendations = result.get('recommendations', [])
     chosen=[*recommendations,*result.get('allergy_review_candidates',[])]
+    previews = {}
     if chosen:
         report('candidate_revalidation')
         fresh=recommend(repo,conditions,only_recipe_id=[c['catalog_recipe_id'] for c in chosen],
                         ranker=lambda req,value:value,result_limit=max(4,len(recommendations)),
-                        revalidate_only=True)
+                        revalidate_only=True, recheck_ingredient_ids=recipe_ingredient_ids(chosen))
         by_id={c['catalog_recipe_id']:c for c in [*fresh['recommendations'],*fresh.get('allergy_review_candidates',[])]}
         if any(c['catalog_recipe_id'] not in by_id or any(c.get(k)!=by_id[c['catalog_recipe_id']].get(k)
             for k in ('recipe_ref','nutrition_per_serving','ingredients','cook_time_minutes','stock_status','can_start_cooking','allergen_conflicts')) for c in chosen):
             result.update(status='stale_unvalidated',recommendations=[],allergy_review_candidates=[],requires_confirmation=True)
+        else:
+            for item in recommendations:
+                verified = by_id[item['catalog_recipe_id']]
+                if verified.get('source_preview') and all(item.get(k) == verified.get(k) for k in ('steps', 'name', 'servings')):
+                    previews[item['catalog_recipe_id']] = verified['source_preview']
     # Recheck public release immediately before publishing; never persist a
     # raw profile, history, weekly memory or a model prompt in conditions JSON.
     from .lg_kini_recommendations import references_current
@@ -612,7 +643,15 @@ def publish_recommendation(repo,conditions, *, request_key=None, result_limit=No
         result.update(status='stale_unvalidated',recommendations=[],allergy_review_candidates=[],requires_confirmation=True)
     result.pop('profile_snapshot',None); result.pop('weekly_memory',None)
     report('saving_recommendation')
-    return repo.save_recommendation(conditions,result,request_key=request_key)
+    saved = repo.save_recommendation(conditions,result,request_key=request_key)
+    # Only the fresh HTTP result carries this hint, never stored history or the AI prompt.
+    if previews:
+        from .pre_cooking_substitutions import fingerprint
+        for item in saved['recommendations']:
+            preview = previews.get(item['catalog_recipe_id'])
+            if preview:
+                item['source_preview'] = {**preview, 'snapshot':fingerprint([saved['request_id'], preview['snapshot']])}
+    return saved
 
 
 @api.get('/api/recommendations/<request_id>')
@@ -639,11 +678,12 @@ def refine_recommendation(repo,account):
     from .recommendation_refinement import refine, pending_base
     data=payload()
     if set(data)-{'request_id','text','prior_turns','pending_conditions','prior_answers','awaiting_clarification','external_dialogue_consent'}: raise ValueError()
-    source=repo.recommendation(data['request_id'])
+    source_id=recommendation_id(data['request_id'])
+    source_conditions=repo.recommendation_conditions(source_id)
     effective_consent = data.get('external_dialogue_consent') is True or dialogue_consent(account)
     if os.getenv('KINI_RECOMMENDATION_DIALOGUE_PROVIDER','local')=='openai' and not effective_consent:
         return jsonify(code='dialogue_consent_required',error='대화 텍스트의 OpenAI 전달 안내를 확인하고 동의해 주세요.'),403
-    stored={k:v for k,v in source['conditions'].items() if k in Conditions.model_fields}
+    stored={k:v for k,v in source_conditions.items() if k in Conditions.model_fields}
     conditions=pending_base(stored,data.get('pending_conditions'),model=Conditions)
     try:
         result=refine(conditions,data['text'],prior_turns=data.get('prior_turns',[]),
@@ -656,8 +696,8 @@ def refine_recommendation(repo,account):
         return jsonify(status='refinement_unavailable',message='조건 해석이 지연되고 있어요. 기존 조건은 유지됩니다. 다시 말씀해 주세요.'),503
     if result['status']=='conditions_proposed' and 'different' in result['conditions'].get('ranking_preferences', []):
         from .recommendation_refinement import exclude_prior_menus
-        exclude_prior_menus(result['conditions'],source)
-    return jsonify(source_request_id=source['id'],**result)
+        exclude_prior_menus(result['conditions'],repo.recommendation(source_id))
+    return jsonify(source_request_id=source_id,**result)
 
 
 def conversation_route(fn):
@@ -728,8 +768,11 @@ def conversation_turn_status(repo,account,session_id,turn_id):
 @api.post('/api/recommendations/transcribe')
 @scoped
 def transcribe(repo,account):
-    source=repo.recommendation_identity(request.args['request_id'])
-    if set(request.args)!={'request_id'} or len(request.args.getlist('request_id'))!=1: raise ValueError()
+    if set(request.args)=={'scope'} and request.args.getlist('scope')==['inventory']:
+        source={'scope':'inventory'}
+    elif set(request.args)=={'request_id'} and len(request.args.getlist('request_id'))==1:
+        source={'source_request_id':repo.recommendation_identity(request.args['request_id'])['id']}
+    else: raise ValueError()
     if request.mimetype not in {'audio/webm','audio/mp4','audio/ogg','audio/wav','audio/x-wav','audio/mpeg'}: raise ValueError()
     data=request.stream.read(2*1024*1024+1)
     if not 0<len(data)<=2*1024*1024: return jsonify(error='음성은 2MB 이하로 보내 주세요.'),413
@@ -737,7 +780,7 @@ def transcribe(repo,account):
         from .local_stt import transcribe_bytes_bounded
         text=(current_app.config.get('B_STT_TRANSCRIBER') or transcribe_bytes_bounded)(data)
         if not isinstance(text,str) or not 0<len(text.strip())<=1000: raise ValueError()
-        return jsonify(source_request_id=source['id'],transcript=text.strip())
+        return jsonify(**source,transcript=text.strip())
     except TimeoutError: return jsonify(error='음성 인식 시간이 초과됐습니다. 다시 말씀해 주세요.'),504
     except Exception: return jsonify(error='음성을 인식하지 못했습니다. 다시 말씀해 주세요.'),503
 
@@ -748,10 +791,14 @@ def speech(repo,account):
     import base64
     from .local_tts import synthesize_speech_bytes
     data=payload()
-    if set(data)!={'request_id','text'} or not isinstance(data['text'],str) or not 0<len(data['text'])<=500: raise ValueError()
-    source=repo.recommendation_identity(data['request_id'])
+    if not isinstance(data.get('text'),str) or not 0<len(data['text'])<=500: raise ValueError()
+    if set(data)=={'scope','text'} and data['scope']=='inventory':
+        source={'scope':'inventory'}
+    elif set(data)=={'request_id','text'}:
+        source={'source_request_id':repo.recommendation_identity(data['request_id'])['id']}
+    else: raise ValueError()
     audio=(current_app.config.get('B_TTS_SYNTHESIZER') or synthesize_speech_bytes)(data['text'])
-    return jsonify(source_request_id=source['id'],audio_base64=base64.b64encode(audio).decode('ascii'),mime_type='audio/wav')
+    return jsonify(**source,audio_base64=base64.b64encode(audio).decode('ascii'),mime_type='audio/wav')
 
 
 @api.get('/api/data/inventory')
@@ -760,6 +807,18 @@ def inventory(repo,account):
     from .recommendation_context import storage_priority
     items = repo.inventory(include_nutrition_status=True)
     return jsonify(household_id=repo.account_id,items=[{**i,'storage_priority':storage_priority(i)} for i in items])
+
+
+@api.post('/api/inventory/questions')
+@scoped
+def inventory_question(repo, account):
+    from .inventory_questions import answer_inventory_question
+    data = payload()
+    question = data.get('question')
+    if set(data) != {'question'} or not isinstance(question, str) or not 1 <= len(question.strip()) <= 500:
+        return jsonify(error='질문은 1~500자로 입력해 주세요.'), 400
+    repo.account_settings = obj(account.get('settings'))
+    return jsonify(household_id=repo.account_id, **answer_inventory_question(question.strip(), repo.inventory()))
 
 
 INVENTORY_UNITS = {'g', 'kg', 'ml', 'mL', 'L', 'l', '개', '알', '팩', '봉', '통', '병', '모', '장', '줄기', '송이', '쪽'}
@@ -771,13 +830,23 @@ def inventory_amount(value, unit):
     return Decimal(str(value))
 
 
+def inventory_capacity(data, unit):
+    from .quantity_models import PackageCapacity
+    if 'package_capacity' not in data:
+        return {}
+    capacity = PackageCapacity.model_validate(data['package_capacity'])
+    if capacity.unit != 'g' or (unit is not None and capacity.per_unit != unit):
+        raise ValueError('선택한 단위 1개당 중량을 g으로 입력해 주세요.')
+    return {'package_capacity': capacity.model_dump()}
+
+
 @api.post('/api/data/inventory/stock-in')
 @scoped
 def inventory_stock_in(repo, account):
     from .lg_kini_cooking import receive_inventory
 
     data = payload()
-    amount_keys = set(data) - {'client_event_id', 'ingredient_id', 'expiry_date'}
+    amount_keys = set(data) - {'client_event_id', 'ingredient_id', 'expiry_date', 'package_capacity'}
     if amount_keys not in ({'quantity_g'}, {'quantity', 'unit'}):
         raise ValueError()
     ingredient_id = data['ingredient_id']
@@ -789,7 +858,8 @@ def inventory_stock_in(repo, account):
     if not quantity.is_finite() or not 0 < quantity <= limit:
         return jsonify(error=f'입고 수량을 0보다 크고 {limit:,}{unit} 이하로 입력해 주세요.'), 400
     expiry_date = date.fromisoformat(data['expiry_date']) if data.get('expiry_date') is not None else None
-    result = receive_inventory(repo, uid(data['client_event_id']), ingredient_id, quantity, expiry_date, unit=unit)
+    result = receive_inventory(repo, uid(data['client_event_id']), ingredient_id, quantity, expiry_date, unit=unit,
+                               **inventory_capacity(data, unit))
     if result is None:
         return jsonify(error='이미 다른 내용으로 처리된 입고 요청이에요. 재고를 다시 조회해 주세요.'), 409
     return jsonify(result)
@@ -809,7 +879,7 @@ def inventory_quantity_update(repo, account, item_id):
     from .lg_kini_cooking import update_inventory_quantity
 
     data = payload()
-    if set(data) - {'quantity', 'unit', 'client_event_id', 'name'}:
+    if set(data) - {'quantity', 'unit', 'client_event_id', 'name', 'package_capacity'}:
         raise ValueError()
     name = inventory_label(data.get('name'))
     if 'name' in data and (not name or 'client_event_id' not in data):
@@ -818,7 +888,8 @@ def inventory_quantity_update(repo, account, item_id):
     if not quantity.is_finite() or not 0 < quantity <= 1000000:
         return jsonify(error='수량을 0보다 크고 1,000,000 이하로 입력해 주세요.'), 400
     request_id = uid(data['client_event_id']) if 'client_event_id' in data else None
-    result = update_inventory_quantity(repo, item_id, quantity, unit=data.get('unit'), request_id=request_id, name=name)
+    result = update_inventory_quantity(repo, item_id, quantity, unit=data.get('unit'), request_id=request_id,
+                                       name=name, **inventory_capacity(data, data.get('unit')))
     if result is None:
         return jsonify(error='재고가 이미 변경됐어요. 재고를 다시 조회해 주세요.'), 409
     return jsonify(status='saved', inventory_item_id=result)
@@ -857,6 +928,9 @@ def catalog(repo,account):
     if view == 'summary':
         from .lg_kini_repository import recipe_summary
         rows=[recipe_summary(row) for row in rows]
+    else:
+        from .lg_kini_catalog import display_recipes
+        rows=display_recipes(repo.db, rows)
     return jsonify(items=[{**r,'external_id':r['id'],'source_external_id':r['external_id'],
         'estimated_cook_time_minutes':r['cook_time_minutes'] if r['cook_time_status']=='estimated' else None}
         for r in rows],total=total,release=release,offset=offset,limit=limit,has_more=offset+limit<total)
@@ -950,6 +1024,9 @@ def meal_feedback(repo,account,record_id):
 def nutrition_report(repo,account):
     from .lg_kini_reporting import report
     include_history=request.args.get('include_history')
+    include_pending=request.args.get('include_pending')
+    if include_pending not in {None, '1'} or (include_pending and not include_history):
+        raise ValueError('섭취량 대기 조회 옵션을 확인해 주세요.')
     if include_history not in {None, '1'} or (include_history and request.path.endswith('/needs')):
         raise ValueError('식사 기록 조회 옵션을 확인해 주세요.')
     options = {}
@@ -958,6 +1035,9 @@ def nutrition_report(repo,account):
                    'offset': max(0,int(request.args.get('offset',0)))}
     start,end=period(); value=report(repo,start,end,request.args.get('member_id'),**options)
     value['period']=request.args.get('period','week')
+    if include_pending:
+        from .lg_kini_cooking_review import pending_intakes
+        value['pending_cooking'] = pending_intakes(repo, request.args.get('member_id'))
     if request.path.endswith('/needs'):
         value.update(date=str(end),notice='영양소별로 값이 있는 끼니마다 하루 기준의 1/3을 적용합니다.')
         for person in value['members']:
@@ -1246,7 +1326,7 @@ def inventory_recipes(repo,account):
     from .inventory_recipes import (
         COLD_STORAGE_TYPES, UNCONFIRMED_LINKS, inventory_review_key, is_inventory_dessert, match_catalog_recipe_stock,
     )
-    from .lg_kini_recommendations import verified_grams
+    from .lg_kini_recommendations import recommendation_grams
     from .lg_kini_repository import recipe_ingredient_ids
 
     view=request.args.get('view','full')
@@ -1260,7 +1340,7 @@ def inventory_recipes(repo,account):
             lot['expires_on'] and date.fromisoformat(str(lot['expires_on'])) < today
         ):
             continue
-        grams = verified_grams(lot)
+        grams = recommendation_grams(lot)
         if grams is None:
             unknown_weight.add(lot['ingredient_id'])
         else:
@@ -1417,28 +1497,43 @@ def instructions(repo,account,recipe_id):
 @api.post('/api/cooking-sessions/<session_id>/dialogue')
 @scoped
 def cooking_dialogue(repo,account,session_id):
-    from .lg_kini_cooking import session,dialogue_context
+    from .lg_kini_cooking import cooking_draft,dialogue_context
     from .cooking_dialogue import advance
-    from .cooking_dialogue_ai import understand,select_step,understand_capture
-    draft=session(repo,session_id)
+    from .cooking_dialogue_ai import understand,select_step,understand_capture,explain_step
+    draft, recipe = cooking_draft(repo, session_id)
     if draft['status'] == 'cancelled':
         return jsonify(error='이미 취소한 조리입니다. 메뉴를 다시 추천받아 주세요.', code='cooking_not_active'), 409
     if draft['status']!='active': return jsonify(error='이미 완료한 조리입니다.',code='cooking_not_active'),409
     if draft.get('cooking_review'):
         return jsonify(error='조리 요약을 이미 저장했어요. 식사 완료를 알려 주세요.',code='cooking_review_saved'),409
     value=CookingDialogueInput.model_validate(payload())
-    context = dialogue_context(repo, draft)
+    people = repo.members(repo.cooking_scope(draft['request_id'])['participant_ids'])
+    context = dialogue_context(repo, draft, recipe=recipe, people=people)
     if value.purpose == 'change_tracking':
+        from .cooking_context_ai import public_spellings
         from .family_meals import known_food_conflict
-        recommendation = repo.recommendation(draft['request_id'])
-        people = repo.members(recommendation['participant_ids'])
-        context['base_ingredients'] = list(context['ingredients'])
-        rows = repo.db.execute('SELECT id,name FROM public.ingredients ORDER BY id')
-        context['ingredients'] = [{'ingredient_id': i['id'], 'name': i['name'], 'aliases': [i['name']]} for i in rows]
+        # Only speech/text matching requires the full dictionary. Existing changes
+        # and conversation pointers on resume must still be validated.
+        changes = value.state.capture.changes if value.state and value.state.capture else []
+        memory = value.state.conversation_context if value.state else None
+        linked = {c.ingredient_id for c in changes}
+        linked.update(c.replacement_source_id for c in changes if c.replacement_source_id is not None)
+        if memory:
+            linked.update(t.ingredient_id for t in [memory.pending_question, memory.last_target,
+                                                    *memory.quantity_skipped] if t)
+        if value.action == 'utterance' or linked:
+            sql, args = 'SELECT id,name FROM public.ingredients', ()
+            if value.action != 'utterance':
+                args = tuple(linked)
+                sql += ' WHERE id IN (' + ','.join('?' for _ in args) + ')'
+            rows = repo.db.execute(sql + ' ORDER BY id', args)
+            context['ingredients'] = [{'ingredient_id': i['id'], 'name': i['name'], 'aliases': [i['name']]} for i in rows]
+        context['public_spellings'] = public_spellings
         context['participants'] = people
         context['blocked_ids'] = []
         context['safety_check'] = lambda ingredient: any(known_food_conflict(repo.db, p, [ingredient['name']], ingredient['ingredient_id']) for p in people)
     return jsonify(advance(context,value,interpret=understand,select_step=select_step,interpret_capture=understand_capture,
+        explain_step=explain_step,
         state_factory=CookingState,quantity_factory=CookingDraft))
 
 
@@ -1511,15 +1606,12 @@ def ingredient_nutrition(repo,account):
 @scoped
 def capacity(repo,account,item_id):
     from .quantity_models import CapacityConfirmation
+    from .lg_kini_cooking import save_lot_capacity
     value=CapacityConfirmation.model_validate(payload())
+    capacity = value.package_capacity.model_dump()
     with repo.db:
-        row=repo.db.execute('SELECT weight_info FROM kini_private.inventory_items WHERE account_id=? AND id=? FOR UPDATE',
-            (repo.account_id,inventory_item_id(item_id))).fetchone()
-        if not row: raise PermissionError()
-        details=obj(row['weight_info']); details['package_capacity']=value.package_capacity.model_dump()
-        repo.db.execute('UPDATE kini_private.inventory_items SET weight_info=?::jsonb,updated_at=CURRENT_TIMESTAMP WHERE account_id=? AND id=?',
-            (json.dumps(details),repo.account_id,inventory_item_id(item_id)))
-    return jsonify(inventory_item_id=inventory_item_id(item_id),package_capacity=details['package_capacity'],stock_quantity_unchanged=True)
+        save_lot_capacity(repo, inventory_item_id(item_id), capacity)
+    return jsonify(inventory_item_id=inventory_item_id(item_id),package_capacity=capacity,stock_quantity_unchanged=True)
 
 
 @api.post('/api/inventory/usage-preview')

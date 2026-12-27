@@ -18,6 +18,7 @@ from .lg_kini_repository import uid,obj,number,nutrients,WEEK_NUTRIENTS,meal_sna
 from .lg_kini_ids import entity_id
 from .private_ids import inventory_item_id, inventory_event_id, cooking_id, canonical_private_storage
 from .private_nonces import nonce_uuid, nonce_storage, server_key, inventory_nonce
+from .unit_conversion import SI, inventory_mass_basis, inventory_mass_rules
 
 UNMEASURED_KEY = '_unmeasured_recipe_ingredients'
 
@@ -26,21 +27,18 @@ def digest(value):
     return sha256(json.dumps(value,sort_keys=True,ensure_ascii=False,separators=(',',':')).encode()).hexdigest()
 
 
-def lock_account(repo):
+def lock_account(repo, *, profiles=False):
     statements=[('SELECT id FROM kini_private.accounts WHERE id=? FOR UPDATE',(repo.account_id,)),
                 ('SELECT pg_advisory_xact_lock(hashtextextended(?,81202))',(repo.account_id,))]
+    if profiles:
+        # Profile edits also take row locks. Keep the same lock order in one flight.
+        statements.append(('SELECT id FROM kini_private.members WHERE account_id=? ORDER BY id FOR UPDATE',
+                           (repo.account_id,)))
     if callable(getattr(repo.db,'read_batch',None)):
         # Pipeline preserves server execution order: row lock, then journal lock.
         repo.db.read_batch(statements)
     else:
-        for query,args in statements: repo.db.execute(query,args).fetchone()
-
-
-def lock_profiles(repo):
-    # Member updates take row locks too, so confirmation cannot race a profile
-    # change between the latest safety check and the cooking-session insert.
-    repo.db.execute('SELECT id FROM kini_private.members WHERE account_id=? ORDER BY id FOR UPDATE',
-                    (repo.account_id,)).fetchall()
+        for query,args in statements: repo.db.execute(query,args).fetchall()
 
 
 def cooking_nonce(draft):
@@ -66,7 +64,8 @@ def _owned_recipe(repo, draft):
     return value if value and value['id'] == draft['recipe_ref'].get('id') else None
 
 
-def session(repo,identifier):
+def cooking_draft(repo, identifier):
+    """Authorize the session once. Dialogue and review need no meal or display totals."""
     identifier=cooking_id(identifier)
     if identifier.startswith('CS') and not canonical_private_storage():
         raise ValueError('현재 조리 식별자 형식을 확인해 주세요.')
@@ -77,19 +76,25 @@ def session(repo,identifier):
         row=repo.db.execute('SELECT * FROM kini_private.cooking_sessions WHERE account_id=? AND id=?',
             (repo.account_id,identifier)).fetchone()
     if not row: raise PermissionError()
+    return _decode_draft(repo, row)
+
+
+def _decode_draft(repo, row, recipe=None):
     result=decode_row(row)
     result['id']=uid(result['id']); result['ingredients']=obj(result['ingredients'],list); result['recipe_ref']=obj(result['recipe_ref'])
+    if recipe is not None and recipe['id'] != result['recipe_ref']['id']:
+        raise ValueError('조리 레시피를 다시 확인해 주세요.')
     if set(result['recipe_ref'])=={'id'}:
-        rows=repo.recipes(ids=[result['recipe_ref']['id']])
-        current = rows[0] if rows else _owned_recipe(repo, result)
-        if current:
+        rows=[recipe] if recipe is not None else repo.recipes(ids=[result['recipe_ref']['id']])
+        recipe = rows[0] if rows else _owned_recipe(repo, result)
+        if recipe:
             from .lg_kini_recommendations import reference
-            result['recipe_ref']=reference(current)
+            result['recipe_ref']=reference(recipe)
             if not rows:
                 # Existing clients use session steps before the general active
                 # catalog endpoint; an inactive owned recipe must stay bounded.
-                result['steps']=current['steps']
-                result['instructions_status']='linked' if current['steps'] else 'unavailable'
+                result['steps']=recipe['steps']
+                result['instructions_status']='linked' if recipe['steps'] else 'unavailable'
     for index,line in enumerate(result['ingredients']):
         if 'id' not in line:line['id']=str(uuid5(UUID(cooking_nonce(result)),'ingredient/'+str(index)))
     ingredients = result['ingredients']
@@ -97,16 +102,25 @@ def session(repo,identifier):
     result['recipe_id']=result['recipe_ref']['id']; result['household_id']=repo.account_id
     result['planned_servings']=number(result['planned_servings'])
     result['request_id']=uid(result['recommendation_id']) if result['recommendation_id'] else None
+    from .lg_kini_cooking_review import stored_review
+    result['cooking_review'] = stored_review(result)
+    return result, recipe
+
+
+def session(repo, identifier):
+    result, _ = cooking_draft(repo, identifier)
     meals=repo.db.execute('SELECT id FROM kini_private.meals WHERE account_id=? AND save_request_key=? ORDER BY id',
         (repo.account_id,server_key(cooking_nonce(result)))).fetchall()
     result['meal_record_id']=entity_id(meals[0]['id']) if meals else None
+    return _session_view(repo, result)
+
+
+def _session_view(repo, result, *, recommendation=None):
     from .pre_cooking_substitutions import effective_steps, stored_plan
     changed_steps = effective_steps(result)
     if changed_steps is not None:
         result['steps'] = changed_steps
         result['instructions_status'] = 'linked' if changed_steps else 'changed_plan_review_required'
-    from .lg_kini_cooking_review import stored_review
-    result['cooking_review'] = stored_review(result)
     if result['cooking_review']:
         review = result['cooking_review']
         result['effective_ingredients'] = review['usage']
@@ -119,7 +133,7 @@ def session(repo,identifier):
         result['nutrition_source'] = 'confirmed_cooking_plan'
     else:
         result['nutrition_per_serving'], result['nutrition_source'] = cooking_nutrition(
-            repo, result, use_published_default=changed_steps is None)
+            repo, result, use_published_default=changed_steps is None, recommendation=recommendation)
     result['family_plans'] = (stored_plan(result) or {}).get('family_plans', [])
     return result
 
@@ -177,16 +191,15 @@ def ingredient_deltas(original, actual, unknown_deltas=None):
     return changes
 
 
-def adjusted_recipe_nutrition(candidate, servings, actual, catalog, *, remaining=1, unknown_deltas=None):
-    """Apply only ingredient differences to the pinned recipe nutrition."""
-    original, totals = recipe_nutrition_basis(candidate, servings)
-    if original and all(actual.get(key, 0) == 0 for key in original):
-        candidate = None
-        original, totals = recipe_nutrition_basis(candidate, servings)
-    changes = ingredient_deltas(original, actual, unknown_deltas)
+def _apply_grams(totals, changes, catalog, cache):
+    """Use one nutrient basis for recipe weights and subsequent signed changes."""
     for key, delta in changes.items():
-        row = catalog.get(key)
-        facts, basis, unit = nutrients(row['nutrition']) if row else ({}, None, None)
+        if delta == 0:
+            continue
+        if key not in cache:
+            row = catalog.get(key)
+            cache[key] = nutrients(row['nutrition']) if row else ({}, None, None)
+        facts, basis, unit = cache[key]
         for nutrient, current in totals.items():
             if current is None:
                 continue
@@ -194,6 +207,45 @@ def adjusted_recipe_nutrition(candidate, servings, actual, catalog, *, remaining
             if value == 0:
                 continue
             totals[nutrient] = current + value * delta / basis if value is not None and delta is not None else None
+
+
+def _per_serving(weights, servings, catalog, cache):
+    if not servings or not weights:
+        return dict.fromkeys(WEEK_NUTRIENTS)
+    totals = dict.fromkeys(WEEK_NUTRIENTS, 0.0)
+    _apply_grams(totals, weights, catalog, cache)
+    return {key: round(value / servings, 4) if value is not None else None for key, value in totals.items()}
+
+
+def ingredient_based_recipes(recipes, catalog):
+    """Replace estimates with the same gram calculation used at cooking start.
+
+    Keep published nutrition intact. Cache only decoded ingredient facts from
+    this read, so revalidation never inherits the previous catalog.
+    """
+    result, cache = [], {}
+    for recipe in recipes:
+        if recipe.get('nutrition_status') == 'estimated':
+            lines = recipe['ingredients']
+            weights = ingredient_weights(lines)
+            if (any(not key or not grams for key, grams in weights.items())
+                    or any(line.get('mapping_status') in {'연결 확인 필요', '기존 연결 확인 필요', 'unreviewed', 'pending'}
+                           for line in lines)):
+                weights = {}
+            facts = _per_serving(weights, number(recipe.get('servings')), catalog, cache)
+            recipe = {**recipe, 'nutrition': facts, 'nutrition_basis': {'amount': 1, 'unit': 'serving'}}
+        result.append(recipe)
+    return result
+
+
+def adjusted_recipe_nutrition(candidate, servings, actual, catalog, *, remaining=1, unknown_deltas=None):
+    """Apply only ingredient differences to the pinned recipe nutrition."""
+    original, totals = recipe_nutrition_basis(candidate, servings)
+    if original and all(actual.get(key, 0) == 0 for key in original):
+        candidate = None
+        original, totals = recipe_nutrition_basis(candidate, servings)
+    changes = ingredient_deltas(original, actual, unknown_deltas)
+    _apply_grams(totals, changes, catalog, {})
     source = 'cooking_ingredients'
     if candidate:
         source = candidate.get('nutrition_source', 'published_recipe')
@@ -203,24 +255,22 @@ def adjusted_recipe_nutrition(candidate, servings, actual, catalog, *, remaining
              for key, value in totals.items()}, source)
 
 
-def cooking_nutrition(repo, draft, *, use_published_default=True, ingredient_catalog=None):
+def cooking_nutrition(repo, draft, *, use_published_default=True, ingredient_catalog=None, recommendation=None):
     servings = draft.get('planned_servings')
     lines = cooking_ingredient_lines(draft)
     if not servings or not lines:
         return dict.fromkeys(WEEK_NUTRIENTS), 'cooking_ingredients'
-    candidate = (recipe_candidate(repo.recommendation(draft['request_id']), draft['recipe_ref'])
+    candidate = (recipe_candidate(recommendation or repo.recommendation(draft['request_id']), draft['recipe_ref'])
                  if use_published_default and draft.get('request_id') else None)
     if candidate and candidate.get('nutrition_status') == 'estimated':
         candidate = None
     actual = ingredient_weights(lines)
     original, totals = recipe_nutrition_basis(candidate, servings)
     if candidate and not ingredient_deltas(original, actual):
-        total, source = totals, 'published_recipe'
-    else:
-        from .pre_cooking_substitutions import effective_catalog
-        catalog = effective_catalog(repo, draft) if ingredient_catalog is None else ingredient_catalog
-        total, source = adjusted_recipe_nutrition(None, servings, actual, catalog)
-    return {key: round(value / servings, 4) if value is not None else None for key, value in total.items()}, source
+        return {key: round(v / servings, 4) if v is not None else None for key, v in totals.items()}, 'published_recipe'
+    from .pre_cooking_substitutions import effective_catalog
+    catalog = effective_catalog(repo, draft) if ingredient_catalog is None else ingredient_catalog
+    return _per_serving(actual, servings, catalog, {}), 'cooking_ingredients'
 
 
 def missing_cooking_weights(ingredients):
@@ -252,24 +302,9 @@ def create(repo,data):
     if candidate.get('can_start_cooking') is False:
         raise ValueError('알레르기 충돌 재료가 있어요. 재료를 대체하거나 다른 메뉴를 선택해 주세요.')
     from .lg_kini_recommendations import recommend
-    current=recommend(repo,recommendation['conditions'],only_recipe_id=candidate['catalog_recipe_id'],ranker=lambda req,result:result)
-    if not current['recommendations']: raise ValueError('프로필 또는 안전 조건이 변경됐습니다. 다시 추천해 주세요.')
-    checked=current['recommendations'][0]
-    if checked.get('can_start_cooking') is False:
-        raise ValueError('알레르기 충돌 재료가 있어요. 재료를 대체하거나 다른 메뉴를 선택해 주세요.')
-    if checked.get('servings_status') in {'estimated','needs_review'}:
-        raise ValueError('추정 인분과 실제 재료 중량을 먼저 확인해 주세요.')
-    from .pre_cooking_preparation import needed
-    original=next(iter(repo.recipes(ids=[candidate['catalog_recipe_id']])),None)
-    if original is None or (original.get('_reviewed_public_reference') and needed(original,repo.ingredients())):
-        raise ValueError('실제 재료·분량·식품 영양 항목을 먼저 확인해 주세요.')
-    if any(candidate.get(k)!=checked.get(k) for k in ('recipe_ref','ingredients','nutrition_per_serving','cook_time_minutes','stock_status')):
-        raise ValueError('레시피 또는 재고 조건이 변경됐습니다. 다시 추천해 주세요.')
-    from .lg_kini_recommendations import references_current
     ref=candidate['recipe_ref']
-    if not references_current(repo,[candidate]):raise ValueError('레시피가 변경됐습니다.')
-    people=repo.members(recommendation['participant_ids']); servings=len(people)
-    if not people: raise ValueError()
+    servings=len(set(recommendation['participant_ids']))
+    if not servings: raise ValueError()
     lines = candidate['ingredients']
     recipe_servings = number(candidate.get('servings'))
     if not recipe_servings or not lines:
@@ -300,13 +335,26 @@ def create(repo,data):
         # unmeasured lines separately inside the existing snapshot JSON.
         ingredients[0][UNMEASURED_KEY] = unmeasured
     with repo.db:
-        lock_account(repo)
-        lock_profiles(repo)
-        latest=recommend(repo,recommendation['conditions'],only_recipe_id=candidate['catalog_recipe_id'],ranker=lambda req,result:result)
+        lock_account(repo, profiles=True)
+        # One current safety/stock check under the locks. No meal history ranking.
+        latest=recommend(repo,recommendation['conditions'],only_recipe_id=candidate['catalog_recipe_id'],
+                         ranker=lambda req,result:result, revalidate_only=True)
         if not latest['recommendations'] or latest['recommendations'][0].get('can_start_cooking') is False:
             raise ValueError('가족 또는 조리 조건이 변경됐습니다. 재료와 메뉴를 다시 확인해 주세요.')
-        if any(checked.get(k)!=latest['recommendations'][0].get(k) for k in ('recipe_ref','ingredients','nutrition_per_serving','stock_status')):
+        checked = latest['recommendations'][0]
+        if checked.get('servings_status') in {'estimated','needs_review'}:
+            raise ValueError('추정 인분과 실제 재료 중량을 먼저 확인해 주세요.')
+        if any(candidate.get(k)!=checked.get(k) for k in ('recipe_ref','ingredients','nutrition_per_serving','cook_time_minutes','stock_status')):
             raise ValueError('레시피 또는 재고가 변경됐습니다. 다시 확인해 주세요.')
+        people = latest['profile_snapshot']
+        if {p['id'] for p in people} != set(recommendation['participant_ids']):
+            raise PermissionError()
+        from .pre_cooking_preparation import needed
+        from .lg_kini_recommendations import references_current
+        original=next(iter(repo.recipes(ids=[candidate['catalog_recipe_id']])),None)
+        if original is None or (original.get('_reviewed_public_reference') and needed(original,repo.ingredients())):
+            raise ValueError('실제 재료·분량·식품 영양 항목을 먼저 확인해 주세요.')
+        if not references_current(repo,[candidate]):raise ValueError('레시피가 변경됐습니다.')
         rows=repo.db.execute("SELECT id,recipe_ref FROM kini_private.cooking_sessions WHERE account_id=? AND recommendation_id=? AND status='active'",
             (repo.account_id,recommendation['id'])).fetchall()
         if rows:
@@ -316,10 +364,11 @@ def create(repo,data):
             identifier=rows[0]['id']
         else:
             identifier=str(uuid4())
-            inserted=insert_cooking(repo,identifier,recommendation['id'],ref,candidate['name'],servings,ingredients)
-            if canonical_private_storage(): identifier=str(inserted.fetchone()['id'])
+            inserted=insert_cooking(repo,identifier,recommendation['id'],ref,candidate['name'],servings,
+                                    ingredients, return_row=True).fetchone()
             repo.db.execute('UPDATE kini_private.recommendations SET selected_candidate_id=? WHERE account_id=? AND id=?',
                 (candidate['id'],repo.account_id,recommendation['id']))
+            return prepared_session(repo, inserted, recipe=original, people=people, recommendation=recommendation)
     return session(repo,identifier)
 
 
@@ -338,7 +387,35 @@ def change(repo,identifier,data):
     return session(repo,identifier)
 
 
-def stock_out_amount(lot, data):
+def inventory_journal_json(changes):
+    # The trigger checks before + delta = after as exact PostgreSQL numerics.
+    # Serializing recurring fractions via a float can violate that equality.
+    def encode(value):
+        return format(value, 'f') if isinstance(value, Decimal) else json.dumps(value, allow_nan=False)
+    rows = [','.join(json.dumps(key) + ':' + encode(value) for key, value in row.items()) for row in changes]
+    return '[' + ','.join('{' + row + '}' for row in rows) + ']'
+
+
+def mass_balance(balance, used_g, factor):
+    """Use twelve decimal places in stock, never the rounded UI count."""
+    remaining = balance * factor - used_g
+    return Decimal(0) if remaining <= Decimal('0.000001') else (remaining / factor).quantize(Decimal('1e-12'))
+
+
+def retain_measured_weight(repo, lot, after):
+    # The DB journal clears total grams on every non-g event. Older lots
+    # may only have one measured total and no saved per-package capacity.
+    if lot['unit'] in ('g', 'kg') or after <= 0:
+        return
+    factor, source = inventory_mass_basis(lot)
+    if source != 'measured':
+        return
+    info = {**obj(lot['weight_info']), 'grams': float(after * factor)}
+    repo.db.execute('UPDATE kini_private.inventory_items SET weight_info=?::jsonb WHERE account_id=? AND id=?',
+                    (json.dumps(info), repo.account_id, lot['id']))
+
+
+def stock_out_amount(db, lot, data):
     """Explicit original-unit quantities never require a guessed mass conversion."""
     if 'quantity' in data or 'unit' in data:
         if 'quantity_g' in data or data.get('unit') != lot['unit']:
@@ -348,11 +425,19 @@ def stock_out_amount(lot, data):
         if amount is None or balance is None or not 0 < amount <= min(balance, 1000000):
             raise ValueError('보유 수량 이하의 출고량을 입력해 주세요.')
         return Decimal(str(amount))
-    from .lg_kini_recommendations import verified_grams
-    grams, before = number(data.get('quantity_g')), verified_grams(dict(lot))
-    if grams is None or before is None or not 0 < grams <= min(before, 1000000):
+    lot = dict(lot)
+    rules = inventory_mass_rules(db, [lot])
+    factor, _ = inventory_mass_basis(lot, rules.get(lot['ingredient_id'], ()))
+    grams = number(data.get('quantity_g'))
+    balance = Decimal(str(lot['quantity']))
+    if grams is None or not factor or not 0 < grams <= 1000000 or balance <= 0:
         raise ValueError('실제 보유 중량을 확인해 주세요.')
-    return Decimal(str(lot['quantity'])) * Decimal(str(grams)) / Decimal(str(before))
+    used = Decimal(str(grams))
+    if used > balance * factor + Decimal('0.000001'):
+        raise ValueError('실제 보유 중량을 확인해 주세요.')
+    if lot['unit'] in SI:
+        return min(balance, used / factor)
+    return balance - mass_balance(balance, used, factor)
 
 
 def event_create(repo,data):
@@ -379,7 +464,7 @@ def event_create(repo,data):
         lot=repo.db.execute('SELECT * FROM kini_private.inventory_items WHERE account_id=? AND id=? AND ingredient_id=? FOR UPDATE',
             (repo.account_id,inventory_item_id(data['inventory_item_id']),data['ingredient_id'])).fetchone()
         if not lot: raise PermissionError()
-        delta=-stock_out_amount(lot, data)
+        delta=-stock_out_amount(repo.db, lot, data)
         amount = ({'quantity':data['quantity']} if 'quantity' in data else {'quantity_g':data['quantity_g']})
         details=[{'id':str(uuid4()),'inventory_item_id':inventory_item_id(lot['id']),
                   'ingredient_id':data['ingredient_id'],**amount,'unit':lot['unit'],
@@ -392,8 +477,19 @@ def event_create(repo,data):
     return {'event_id':identifier,'status':'pending','requires_confirmation':True}
 
 
+def save_lot_capacity(repo, item_id, capacity):
+    # Keep the per-unit basis independent of the journal's remaining balance.
+    row = repo.db.execute('SELECT weight_info FROM kini_private.inventory_items WHERE account_id=? AND id=? FOR UPDATE',
+                          (repo.account_id, item_id)).fetchone()
+    if not row:
+        raise PermissionError()
+    details = {**obj(row['weight_info']), 'package_capacity': capacity}
+    repo.db.execute('UPDATE kini_private.inventory_items SET weight_info=?::jsonb,updated_at=CURRENT_TIMESTAMP WHERE account_id=? AND id=?',
+                    (json.dumps(details), repo.account_id, item_id))
+
+
 def receive_inventory(repo, request_id, ingredient_id, quantity, expiry_date, *, unit='g', source_fridge_id=None,
-                      photo_path=None, custom_name=None):
+                      photo_path=None, custom_name=None, package_capacity=None):
     if ingredient_id is None and (source_fridge_id is None or not custom_name):
         raise ValueError()
     if ingredient_id is not None and custom_name is not None:
@@ -404,6 +500,7 @@ def receive_inventory(repo, request_id, ingredient_id, quantity, expiry_date, *,
     fingerprint = digest({
         'action': 'stock_in', 'ingredient_id': ingredient_id,
         **({'custom_name': custom_name} if custom_name is not None else {}),
+        **({'package_capacity': package_capacity} if package_capacity else {}),
         **quantity_key,
         'expiry_date': expiry_date.isoformat() if expiry_date else None,
     })
@@ -454,6 +551,8 @@ def receive_inventory(repo, request_id, ingredient_id, quantity, expiry_date, *,
             ) AS event_id""",
             (repo.account_id, request_id, fingerprint, str(uuid4()), item_id, ingredient_id, unit, quantity, quantity),
         ).fetchone()
+        if package_capacity:
+            save_lot_capacity(repo, item_id, package_capacity)
         result = {'status': 'applied', 'inventory_item_id': item_id, 'event_id': inventory_event_id(event['event_id'])}
         expired = []
         if source_fridge_id is not None:
@@ -501,6 +600,7 @@ def adjust_inventory_quantity(repo, item_id, item, after, reason, *, request_id=
         (repo.account_id, request_id or str(uuid4()), fingerprint or digest({'item': item_id, 'after': str(after), 'reason': reason}),
          str(uuid4()), item_id, item['unit'], before, after, after - before, reason),
     )
+    retain_measured_weight(repo, item, after)
 
 
 def remove_inventory_item(repo, identifier):
@@ -517,9 +617,7 @@ def replace_inventory_lot(repo, item_id, item, quantity, unit, request_id, finge
     reason = 'inventory_name_correction' if rename else 'inventory_unit_correction'
     weight_info = {'status': 'unknown', 'grams': None}
     previous = obj(item['weight_info'])
-    capacity = previous.get('package_capacity')
-    if capacity is not None:
-        weight_info['package_capacity'] = capacity
+    # A new ingredient or unit must not inherit the previous product's weight.
     if item.get('loc_x') is not None and item.get('loc_y') is not None:
         weight_info['photo_source_id'] = previous.get('photo_source_id') or item_id
     # Older installations do not have the Vision slot columns.
@@ -557,12 +655,15 @@ def replace_inventory_lot(repo, item_id, item, quantity, unit, request_id, finge
     return replacement
 
 
-def update_inventory_quantity(repo, identifier, quantity, *, unit=None, request_id=None, name=None):
+def update_inventory_quantity(repo, identifier, quantity, *, unit=None, request_id=None, name=None, package_capacity=None):
     item_id = inventory_item_id(identifier)
     with repo.db:
         item = lock_inventory_item(repo, item_id)
         target_unit = unit or item['unit']
+        if package_capacity and package_capacity['per_unit'] != target_unit:
+            raise ValueError('재고 단위와 중량 기준이 다릅니다.')
         fingerprint = digest({'item': item_id, 'quantity': str(quantity.normalize()), 'unit': target_unit,
+                              **({'package_capacity': package_capacity} if package_capacity else {}),
                               **({'name': name} if name is not None else {})})
         if request_id:
             prior = repo.db.execute('''SELECT payload_hash,event_type,status,items FROM kini_private.inventory_events
@@ -575,10 +676,13 @@ def update_inventory_quantity(repo, identifier, quantity, *, unit=None, request_
         if item['quantity'] <= 0:
             return None
         if target_unit != item['unit'] or (name is not None and name != item['name']):
-            return replace_inventory_lot(repo, item_id, item, quantity, target_unit,
-                                         request_id or str(uuid4()), fingerprint, name)
-        adjust_inventory_quantity(repo, item_id, item, quantity, 'inventory_quantity_correction',
-                                  request_id=request_id, fingerprint=fingerprint)
+            item_id = replace_inventory_lot(repo, item_id, item, quantity, target_unit,
+                                            request_id or str(uuid4()), fingerprint, name)
+        else:
+            adjust_inventory_quantity(repo, item_id, item, quantity, 'inventory_quantity_correction',
+                                      request_id=request_id, fingerprint=fingerprint)
+        if package_capacity:
+            save_lot_capacity(repo, item_id, package_capacity)
         return item_id
 
 
@@ -606,13 +710,16 @@ def confirm_event(repo,identifier,data):
         lot=repo.db.execute('SELECT * FROM kini_private.inventory_items WHERE account_id=? AND id=? AND ingredient_id=? FOR UPDATE',
             (repo.account_id,inventory_item_id(data['inventory_item_id']),data['ingredient_id'])).fetchone()
         if not lot: raise PermissionError()
-        used=stock_out_amount(lot,data)
-        quantity=float(lot['quantity']); after=float(Decimal(str(lot['quantity']))-used)
-        details=[{**draft,'before':quantity,'after':after,'delta':float(Decimal(str(after))-Decimal(str(quantity))),
+        lot = dict(lot)
+        used = stock_out_amount(repo.db, lot, data)
+        quantity = Decimal(str(lot['quantity']))
+        after = quantity - used
+        details=[{**draft,'before':quantity,'after':after,'delta':-used,
                   'confirmation_hash':fingerprint}]
         # The database journal trigger applies the balance exactly once.
         repo.db.execute("UPDATE kini_private.inventory_events SET items=?::jsonb,status='applied',applied_at=CURRENT_TIMESTAMP WHERE account_id=? AND id=?",
-            (json.dumps(details),repo.account_id,inventory_event_id(identifier)))
+            (inventory_journal_json(details),repo.account_id,inventory_event_id(identifier)))
+        retain_measured_weight(repo, lot, after)
     return {'event_id':inventory_event_id(identifier),'status':'applied','requires_confirmation':False}
 
 
@@ -694,41 +801,80 @@ def complete(repo,identifier,data):
     return {'record_id':sorted(record_ids)[0],'record_ids':sorted(record_ids),'status':'saved','nutrition_per_serving':draft['nutrition_per_serving'],'ingredients':draft['ingredients']}
 
 
-def dialogue_context(repo,draft):
+def prepared_session(repo, row, *, recipe, people, stock=None, catalog=None, recommendation=None):
+    """Only a fresh INSERT can use this transaction's checked recipe, profiles and stock."""
+    from .cooking_capture import Capture
+    draft, recipe = _decode_draft(repo, row, recipe)
+    draft['meal_record_id'] = None
+    context = dialogue_context(repo, draft, recipe=recipe, people=people, stock=stock, catalog=catalog)
+    draft['initial_dialogue'] = {
+        'cooking_session_id': draft['id'], 'context_version': context['version'], 'mode': 'listening',
+        'capture': Capture(participant_ids=[p['id'] for p in people]).model_dump(mode='json'),
+    }
+    return _session_view(repo, draft, recommendation=recommendation)
+
+
+def dialogue_context(repo, draft, *, recipe=None, people=None, stock=None, catalog=None):
     from .family_meals import known_food_conflict
-    from .lg_kini_repository import PUBLIC_RECIPE_SOURCES
-    source=obj(draft.get('recipe_ref')).get('source')
-    release=repo.release(source) if source in PUBLIC_RECIPE_SOURCES else repo.release()
-    r=next(iter(repo.recipes(ids=[draft['recipe_id']],release=release)),None) if release else None
+    from .lg_kini_repository import PUBLIC_RECIPE_SOURCES, enabled
+    r = recipe
+    if r is None:
+        source=obj(draft.get('recipe_ref')).get('source')
+        release=repo.release(source) if source in PUBLIC_RECIPE_SOURCES else repo.release()
+        r=next(iter(repo.recipes(ids=[draft['recipe_id']],release=release)),None) if release else None
     if not r:
         r=_owned_recipe(repo,draft)
     if not r: raise ValueError('현재 레시피를 다시 확인해 주세요.')
-    recommendation=repo.recommendation(draft['request_id']); people=repo.members(recommendation['participant_ids'])
+    if people is None:
+        people = repo.members(repo.recommendation(draft['request_id'])['participant_ids'])
     lines = cooking_ingredient_lines(draft)
     ingredients=[{'ingredient_id':i['ingredient_id'],'name':i['name'],'aliases':[i['name']]} for i in lines if i.get('ingredient_id') and i.get('name')]
     units={i['ingredient_id']:[] for i in ingredients}
     if units:
         marks = ','.join('?' for _ in units)
-        rows = repo.db.execute(f'''SELECT ingredient_id,unit FROM kini_private.inventory_items
-            WHERE account_id=? AND quantity>0 AND ingredient_id IN ({marks}) ORDER BY id''',
-            (repo.account_id, *units))
-        for item in rows:
-            if item['unit'] in {'개','모','통','봉','팩','장','알','송이','줄기','쪽'}:
+        if stock is None:
+            stock = repo.db.execute(f'''SELECT ingredient_id,unit FROM kini_private.inventory_items
+                WHERE account_id=? AND quantity>0 AND ingredient_id IN ({marks}) ORDER BY id''',
+                (repo.account_id, *units))
+        for item in stock:
+            if item['ingredient_id'] in units and item['unit'] in {'개','모','통','봉','팩','장','알','송이','줄기','쪽'}:
                 units[item['ingredient_id']].append(item['unit'])
-    blocked=[i['ingredient_id'] for i in ingredients if any(known_food_conflict(repo.db,p,[i['name']],i['ingredient_id']) or p['constraints'] for p in people)]
+        if catalog is None and enabled():
+            catalog = {row['id']: row for row in repo.db.execute(
+                f'SELECT id,name FROM public.ingredients WHERE id IN ({marks})', tuple(units))}
+
+    def blocked_for_family(line):
+        iid, names = line['ingredient_id'], [line['name']]
+        # The v2 check also needs the live canonical name. Fetch it once per dish.
+        if enabled() and catalog is not None:
+            if iid in catalog:
+                names.append(catalog[iid]['name'])
+            iid = None
+        return any(known_food_conflict(repo.db, p, names, iid) or p['constraints'] for p in people)
+
+    blocked=[i['ingredient_id'] for i in ingredients if blocked_for_family(i)]
     scale=draft['planned_servings']/r['servings'] if r['servings'] else None
     expected={i['ingredient_id']:(i['quantity_g']*scale if i['quantity_g'] is not None else None)
               for i in r['ingredients'] if scale and i['ingredient_id']}
     actual={i['ingredient_id']:i['quantity_g'] for i in lines}
     changed=expected.keys()!=actual.keys() or any(
         actual[k]!=v and (actual[k] is None or v is None or abs(actual[k]-v)>1e-6) for k,v in expected.items())
-    from .pre_cooking_substitutions import effective_steps
+    from .pre_cooking_substitutions import effective_steps, stored_plan
     changed_steps = effective_steps(draft)
     context={'session_id':draft['id'],'ingredients':ingredients,'blocked_ids':blocked,'allowed_units':units,
         'steps':r['steps'] if changed_steps is None else changed_steps,'source':draft['recipe_ref'],
         'instructions_status':'linked' if changed_steps is None or changed_steps else 'changed_plan_review_required',
         'recipe_changed':changed if changed_steps is None else not bool(changed_steps)}
     context['version']=digest([context,draft['revision'],draft['ingredients'],people,r['version']])
+    # Quantities come from the same confirmed batch shown on the cooking screen.
+    # The underlying draft already participates in the version above.
+    context['base_ingredients'] = [
+        {'ingredient_id': i['ingredient_id'], 'name': i['name'], 'quantity_g': i['quantity_g']}
+        for i in lines if i.get('ingredient_id') and i.get('name')]
+    context['planned_servings'] = draft['planned_servings']
+    family_plans = (stored_plan(draft) or {}).get('family_plans', [])
+    context['family_steps_differ'] = bool(family_plans and any(
+        plan['steps'] != context['steps'] for plan in family_plans))
     return context
 
 

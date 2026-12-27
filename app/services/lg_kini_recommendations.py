@@ -38,13 +38,25 @@ def reference(recipe):
 
 
 def verified_grams(item):
-    """Unknown or estimated capacity never establishes a no-purchase guarantee."""
+    """Keep readiness checks limited to measured or confirmed inventory."""
+    if item.get('mass_basis_source') == 'confirmed_package':
+        return number(item['quantity_g'])
     info=obj(item.get('weight_info'))
     if info.get('status')=='estimated': return None
     if item['unit'] in {'g','kg'}:
         value=number(item['quantity'])
         return value*(1000 if item['unit']=='kg' else 1) if value is not None else None
     return number(info.get('grams')) if info.get('status') in {'exact','known','measured','confirmed'} else None
+
+
+def recommendation_grams(item):
+    """Use the repository's per-unit conversion for menus without certifying it."""
+    grams = verified_grams(item)
+    if grams is not None:
+        return grams
+    if item.get('mass_basis_source') in {'ingredient_reference', 'tofu_pack_default'}:
+        return number(item.get('quantity_g')) or None
+    return None
 
 
 def references_current(repo,candidates):
@@ -88,11 +100,11 @@ class RecipeCatalogUnavailable(ValueError):
     pass
 
 
-def recommendation_recipes(repo, req, stock_ids, only_recipe_id):
+def recommendation_recipes(repo, req, stock_ids, only_recipe_id, *, release=None, available_stock_ids=None):
     ids = [only_recipe_id] if isinstance(only_recipe_id, str) else only_recipe_id
     if recipe_source() != '10000recipe':
-        return repo.recipes(ids=ids)
-    release = repo.release()
+        return repo.recipes(ids=ids, release=release) if release else repo.recipes(ids=ids)
+    release = release or repo.release()
     if not release:
         raise RecipeCatalogUnavailable('만개의레시피 카탈로그 승인과 활성 릴리스가 필요해요.')
     demo_ids = os.getenv('KINI_DEMO_RECIPE_IDS', '').strip()
@@ -106,6 +118,7 @@ def recommendation_recipes(repo, req, stock_ids, only_recipe_id):
     return repo.recipes(ids=allowed, term=req.get('desired_menu') or '', max_minutes=req.get('cook_time_limit_minutes'),
                         limit=MANRE_CANDIDATE_LIMIT if allowed is not None else None,
                         stock_ids=stock_ids if allowed is not None else (), search=allowed is None,
+                        available_stock_ids=available_stock_ids if allowed is None else None,
                         release=release,required_names=req.get('required_ingredients',()),cuisine=req.get('cuisine'))
 
 
@@ -117,7 +130,7 @@ def _stock_index(stock, today=None):
         if number(item.get('quantity')) is None or item['quantity']<=0: continue
         if item.get('expires_on') and date.fromisoformat(str(item['expires_on'])) < today:
             continue  # Stored expiry can exclude stock, but NEVER sets priority.
-        weight=verified_grams(item)
+        weight=recommendation_grams(item)
         if item.get('ingredient_id') and weight is not None:
             quantities[item['ingredient_id']]+=weight
         if item.get('ingredient_id'):
@@ -206,39 +219,63 @@ def expand_recommendations(result, candidates, limit):
 
 
 def recommend(repo, req, *, ranker=None, only_recipe_id=None, include_allergy_review=False,
-              result_limit=None, revalidate_only=False):
+              result_limit=None, revalidate_only=False, recheck_ingredient_ids=None):
     from .ai.private_ranking import profile_goal_codes
+    from .lg_kini_cooking import ingredient_based_recipes
     from .recommendation_progress import report
     # Revalidation has its own stage; it must not look like an initial search.
     if ranker is None: report('candidate_loading')
-    people=repo.members(req['participant_ids'])
+    release = memory = recipes = None
+    selected_ids = {only_recipe_id} if isinstance(only_recipe_id,str) else set(only_recipe_id or ())
+    batched = hasattr(repo, 'recommendation_inputs') and hasattr(repo.db, 'read_batch')
+    # Explicit demo allow-lists always go through recommendation_recipes.
+    if (batched and revalidate_only and selected_ids and recheck_ingredient_ids is not None
+            and not os.getenv('KINI_DEMO_RECIPE_IDS', '').strip()):
+        people, stock, recipes, ingredients = repo.revalidation_inputs(
+            req['participant_ids'], sorted(selected_ids), recheck_ingredient_ids)
+    elif batched:
+        people, stock, release, memory = repo.recommendation_inputs(
+            req['participant_ids'], revalidate_only=revalidate_only, today=kst_today())
+    else:
+        people = repo.members(req['participant_ids'])
+        stock = repo.inventory()
     if not people: raise ValueError('참여자를 선택해 주세요.')
     taste_profiles = [person for person in people if any(person.get(key) for key in
                      ('spiciness', 'saltiness', 'sweetness', 'meal_styles'))]
     allergies = {label: allergy_key(label) for person in people for label in person['allergies']
                  if isinstance(label, str)}
-    stock = repo.inventory()
-    stock_ids = sorted({item['ingredient_id'] for item in stock if item.get('ingredient_id') is not None})
-    recipes = recommendation_recipes(repo, req, stock_ids, only_recipe_id)
-    ingredients = repo.ingredients(include_images=False, ids=sorted(recipe_ingredient_ids(recipes)), ranking=True)
+    stock_index = _stock_index(stock)
+    if recipes is None:
+        stock_ids = sorted({item['ingredient_id'] for item in stock if item.get('ingredient_id') is not None})
+        # Only broad, no-purchase searches need the SQL prefilter.
+        available_stock_ids = None
+        if not req.get('purchase_allowed') and not include_allergy_review:
+            available_stock_ids = sorted(iid for iid, grams in stock_index[0].items() if grams > 0)
+        recipes = recommendation_recipes(repo, req, stock_ids, only_recipe_id, release=release,
+                                         available_stock_ids=available_stock_ids)
+        ingredients = repo.ingredients(include_images=False, ids=sorted(recipe_ingredient_ids(recipes)),
+                                       ranking=not revalidate_only, preview=revalidate_only)
     # Revalidation compares current safety, stock, recipe and nutrition facts.
     # Meal-history scores only affect ranking and were already calculated for
     # the selected candidates; loading the full history twice can exhaust the
     # request deadline without changing any compared field.
-    memory=({'directions':[], 'recent_recipe_counts':{}, 'ingredient_counts':{},
-             'learned':[], 'participants':[]} if revalidate_only else weekly_memory(repo,people))
+    if revalidate_only:
+        memory = {'directions':[], 'recent_recipe_counts':{}, 'ingredient_counts':{}, 'learned':[], 'participants':[]}
+    elif memory is None:
+        memory = weekly_memory(repo, people)
     candidates,excluded=[],[]
     preferences = req.get('ranking_preferences', [])
     preference_scores = {}
     if ranker is None: report('candidate_filtering')
-    stock_index = _stock_index(stock)
-    selected_ids = {only_recipe_id} if isinstance(only_recipe_id,str) else set(only_recipe_id or ())
     desired = canonical(req['desired_menu']) if req.get('desired_menu') else None
     excluded_terms = [canonical(t) for t in req.get('excluded_ingredients',[])]
     # The recipe feed mixes 계란 and 달걀, sometimes only in the original line.
     # Apply this only to this request's exclusions, never to a member's profile.
     exclude_egg = any(t in {'계란','달걀'} for t in excluded_terms)
-    for recipe in recipes:
+    if revalidate_only:
+        from .pre_cooking_preparation import preview_scope, source_preview
+        scope = preview_scope(people, stock)
+    for recipe in ingredient_based_recipes(recipes, ingredients):
         if recipe.get('_adaptation_draft'):continue  # Select through the source's reviewed-change flow only.
         if only_recipe_id is not None and recipe['id'] not in selected_ids: continue
         if recipe['id'] in req.get('excluded_catalog_recipe_ids',[]): continue
@@ -305,7 +342,7 @@ def recommend(repo, req, *, ranker=None, only_recipe_id=None, include_allergy_re
                 entry['allergen_conflicts'] = conflicts
             excluded.append(entry)
             continue
-        if nutrition.get('fiber_g') is None:
+        if nutrition.get('fiber_g') is None and recipe.get('nutrition_status') != 'estimated':
             nutrition['fiber_g']=fiber_from_ingredients(recipe,ingredients)
         dislikes=sum(canonical(p['value']) in text for person in people for p in person['preferences']
             if isinstance(p,dict) and p.get('kind')=='dislike' and isinstance(p.get('value'),str))
@@ -345,6 +382,10 @@ def recommend(repo, req, *, ranker=None, only_recipe_id=None, include_allergy_re
             'featured_ingredient_evidence':featured,
             'warnings':warnings,'requires_confirmation':bool(warnings),'data_quality':'confirmation_required' if warnings else 'verified',
             'adjustments':[],'scores':{},'personalization_score':0,'source':reference(recipe)})
+        if revalidate_only and not conflicts:
+            preview = source_preview(recipe, ingredients, scope, candidates[-1])
+            if preview:
+                candidates[-1]['source_preview'] = preview
     goals=set().union(*(profile_goal_codes(p) for p in people))
     focus=list(req.get('nutrition_focus',[]))
     goal_focus={'protein_management':'higher_protein','fiber_intake':'higher_fiber',

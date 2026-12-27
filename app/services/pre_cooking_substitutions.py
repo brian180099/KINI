@@ -19,7 +19,7 @@ from urllib.parse import urlsplit
 from .ai.pre_cooking_schema import CulinaryEvidence, CulinaryLeads, PublicCulinaryPayload, PublicCulinaryEvidencePayload
 from .ai.privacy_gateway import _contains_forbidden
 from .family_meals import inspect_payload, known_food_conflict, food_category
-from .lg_kini_repository import number, nutrients, WEEK_NUTRIENTS
+from .lg_kini_repository import number, nutrients, obj, WEEK_NUTRIENTS
 from .lg_kini_recommendations import reference, stock_for, mentioned_allergies, allergy_key
 from .recommendation_context import missing_required, featured_ingredient_evidence
 from .recipe_combinations import canonical, family, NON_ANCHORS, core_combination
@@ -118,8 +118,9 @@ def outcome(status, reason, candidates=None, **extra):
 
 
 def context(repo, request_id, recipe_id, servings=None, *, allow_pending=False, preparation_token=None, cache=None,
-            include_recipe_candidates=True):
-    recommendation, recipe, ingredients, stock = repo.preparation_inputs(request_id, recipe_id)
+            include_recipe_candidates=True, stored=None):
+    recommendation, recipe, ingredients, stock, people = repo.preparation_inputs(
+        request_id, recipe_id, stored=stored, with_people=True, source_only=not include_recipe_candidates)
     candidate = next((c for c in recommendation['candidates'] if c['recipe_id'] == recipe_id), None)
     from .lg_kini_repository import MANRE_CANDIDATE_LIMIT, recipe_source
     if not candidate or not recipe or candidate['recipe_ref'] != reference(recipe):
@@ -130,7 +131,6 @@ def context(repo, request_id, recipe_id, servings=None, *, allow_pending=False, 
         if '땅콩' in recipe['name'] and '볶음우동' in recipe['name']:
             known={row['id'] for row in recipes}
             recipes.extend(row for row in repo.recipes(ids=list(PEANUT_UDON_MENU_IDS)) if row['id'] not in known)
-    people = repo.members(recommendation['participant_ids'])
     if not people or any(p['allergy_status'] == 'unknown' for p in people):
         raise ValueError('함께 먹을 가족의 알레르기 정보를 확인해 주세요.')
     count = number(len(people) if servings is None else servings)
@@ -139,8 +139,15 @@ def context(repo, request_id, recipe_id, servings=None, *, allow_pending=False, 
         raise ValueError('확인된 레시피 인분과 중량이 필요합니다.')
     if not allow_pending and not preparation_token and any(i.get('ingredient_id') not in ingredients or i.get('quantity_g') is None for i in recipe['ingredients']):
         raise ValueError('재료별 식품 연결과 실제 중량을 먼저 확인해 주세요.')
+    # The selected recipe already came from the current approved release.
+    release = {'source':recipe.get('catalog_source', 'mfds_recipe'), 'release_id':recipe['release_id'],
+               'version':recipe['version']}
+    # The same live version binds all visible catalog rows for the small
+    # source preview, a full substitution search and the final start check.
+    catalog_version = recommendation.pop('_preparation_catalog_digest', None)
     scope = fingerprint([repo.account_id, request_id, recipe, people, count,
-                         recommendation['conditions'], ingredients, stock, repo.release(), policy_version()])
+                         recommendation['conditions'], catalog_version or ingredients,
+                         stock, release, policy_version()])
     ctx = {'recommendation': recommendation, 'candidate': candidate, 'recipe': recipe, 'raw_recipe':recipe, 'people': people,
            'servings': count, 'ingredients': ingredients, 'stock': stock, 'scope': scope, 'base_scope': scope, 'recipes': recipes,
            'preparation_token': preparation_token, 'allow_pending': allow_pending}
@@ -165,7 +172,7 @@ def original_only_requirements(ctx, source_id):
              *conditions.get('featured_ingredients', [])] if not missing_required([term], [source['name']])}
 
 
-def validate_final(repo, ctx, recipe, *, family_source_id=None):
+def validate_final(repo, ctx, recipe, *, family_source_id=None, original=False):
     """Local final-composition check, also used inside the start transaction."""
     conditions = ctx['recommendation']['conditions']
     catalog = {**ctx['ingredients'], **recipe.get('_nutrition_overrides', {})}
@@ -223,7 +230,7 @@ def validate_final(repo, ctx, recipe, *, family_source_id=None):
             if c['kind'] != 'meal_sodium_max_mg' or not limit or nutrition['sodium_mg'] > limit:
                 raise ValueError('변경안이 등록된 영양 제한을 충족하지 못합니다.')
     from .recipe_adaptation import check_composition
-    check_composition(repo, ctx, recipe)
+    check_composition(repo, ctx, recipe, original=original)
     return scaled, nutrition
 
 
@@ -810,11 +817,18 @@ def effective_steps(draft):
         number(draft['planned_servings']) == plan['planned_servings']) else []
 
 
-def effective_catalog(repo, draft):
-    catalog = repo.ingredients(include_images=False)
+def effective_catalog(repo, draft, *, ids=None, with_conversions=False):
+    catalog = (repo.ingredients(include_images=False) if ids is None else
+               repo.cooking_ingredients(ids, with_conversions=with_conversions))
     plan = stored_plan(draft)
     if plan:
-        for iid,snapshot in plan.get('food_catalog_snapshots',{}).items():
+        snapshots = plan.get('food_catalog_snapshots', {})
+        # Compound product checks can descend past the recipe's own ingredients.
+        # Keep the full safety graph available in that case, including frozen overrides.
+        if ids is not None and any(obj(row.get('details')).get('component_ingredient_ids')
+                                   for row in (*catalog.values(), *snapshots.values())):
+            catalog = {**repo.ingredients(include_images=False), **catalog}
+        for iid,snapshot in snapshots.items():
             if iid in catalog:catalog[iid]={**catalog[iid],**snapshot}
         for iid, nutrition in plan.get('nutrition_catalog', {}).items():
             if iid in catalog: catalog[iid] = {**catalog[iid], 'nutrition':nutrition}
@@ -827,7 +841,7 @@ def effective_catalog(repo, draft):
 
 def start(repo, data, *, cache=None):
     from uuid import uuid4
-    from .lg_kini_cooking import lock_account, lock_profiles, session, digest
+    from .lg_kini_cooking import lock_account, session, digest, prepared_session
     inline = 'preparation' in data
     token_field = 'preparation_token' if 'preparation_token' in data else 'confirmation_token'
     source = inline or token_field == 'preparation_token'
@@ -838,21 +852,30 @@ def start(repo, data, *, cache=None):
             or any(not isinstance(member, str) or not member for member in original_members)
             or len(original_members) != len(set(original_members))):
         raise ValueError('대체안을 확인한 뒤 시작해 주세요.')
+    preview_stamp = None
     if inline:
-        from .pre_cooking_preparation import Confirmation, materialize
-        confirmation = Confirmation.model_validate(data['preparation']).model_dump()
-        confirmation_hash = digest(['source', confirmation])
+        from .pre_cooking_preparation import Confirmation, materialize, preview_confirmation
+        supplied = data['preparation']
+        if isinstance(supplied, dict) and 'source_preview' in supplied:
+            preview_stamp = supplied['source_preview']
+            if (set(supplied) != {'source_preview', 'confirmed'} or supplied['confirmed'] is not True
+                    or not isinstance(preview_stamp, str) or not re.fullmatch('[a-f0-9]{64}', preview_stamp)):
+                raise ValueError('추천 재료를 다시 확인해 주세요.')
+            confirmation_hash = digest(['source_preview', preview_stamp])
+        else:
+            confirmation = Confirmation.model_validate(supplied).model_dump()
+            confirmation_hash = digest(['source', confirmation])
     else:
         token = data[token_field]
         if not isinstance(token, str) or not re.fullmatch('[a-f0-9]{64}', token): raise ValueError('대체안을 다시 확인해 주세요.')
         confirmation_hash = digest([token, sorted(original_members)]) if original_members else digest(token)
         cache = cache if cache is not None else PublicEvidenceCache()
     with repo.db:
-        lock_account(repo)
-        lock_profiles(repo)
+        lock_account(repo, profiles=True)
         # Authorize replay before checking the snapshot. Only context() needs
         # recipe data, and it loads just the selected candidate for an original.
-        recommendation = repo.recommendation_identity(data['recommendation_request_id'])
+        recommendation = (repo._stored_recommendation(data['recommendation_request_id']) if source else
+                          repo.recommendation_identity(data['recommendation_request_id']))
         rows = repo.db.execute('SELECT id,status FROM kini_private.cooking_sessions WHERE account_id=? AND recommendation_id=?',
                                (repo.account_id, recommendation['id'])).fetchall()
         for row in rows:
@@ -864,15 +887,18 @@ def start(repo, data, *, cache=None):
         if rows: raise ValueError('이 추천에서 이미 시작한 조리를 확인해 주세요.')
         if source:
             ctx = context(repo, recommendation['id'], data['recipe_id'], allow_pending=True,
-                          preparation_token=None if inline else token, cache=cache, include_recipe_candidates=False)
+                          preparation_token=None if inline else token, cache=cache, include_recipe_candidates=False,
+                          stored=recommendation)
             if inline:
                 if ctx['recommendation']['status'] != 'completed' or ctx['candidate'].get('can_start_cooking') is False:
                     raise ValueError('원본 메뉴로 조리를 시작할 수 없습니다. 추천 조건과 알레르기를 확인해 주세요.')
+                if preview_stamp:
+                    confirmation = preview_confirmation(ctx, preview_stamp)
                 prepared, _ = materialize(repo, ctx, ctx['recipe'], confirmation)
                 ctx.update(recipe=prepared, servings=prepared['_planned_servings'], source_confirmed=True)
             from .pre_cooking_preparation import needed
             if needed(ctx['recipe'], ctx['ingredients']): raise ValueError('실제 재료·분량·식품 영양 항목을 확인해 주세요.')
-            ingredients, nutrition = validate_final(repo, ctx, ctx['recipe'])
+            ingredients, nutrition = validate_final(repo, ctx, ctx['recipe'], original=True)
             plan = {'menu_name':ctx['recipe']['name'], 'planned_servings':ctx['servings'], 'ingredients':ingredients,
                     'nutrition_per_serving':nutrition, 'steps':ctx['recipe']['steps']}
             catalog = {**ctx['ingredients'], **ctx['recipe'].get('_nutrition_overrides', {})}
@@ -971,8 +997,7 @@ def start(repo, data, *, cache=None):
         if changed.rowcount!=1: raise ValueError('추천 상태가 바뀌었어요. 다시 확인해 주세요.')
         identifier = str(uuid4())
         inserted=insert_cooking(repo,identifier,recommendation['id'],reference(ctx['recipe']),
-                       plan['menu_name'],plan['planned_servings'],ingredients)
-        from .private_ids import canonical_private_storage
-        if canonical_private_storage(): identifier=str(inserted.fetchone()['id'])
+                       plan['menu_name'],plan['planned_servings'],ingredients,return_row=True)
         # Evidence belongs to this cooking version, not immutable request conditions.
-    return session(repo, identifier)
+        return prepared_session(repo, inserted.fetchone(), recipe=ctx['raw_recipe'], people=ctx['people'],
+                                stock=ctx['stock'], catalog=ctx['ingredients'])

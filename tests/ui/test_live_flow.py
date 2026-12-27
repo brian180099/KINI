@@ -302,6 +302,36 @@ def test_mobile_hides_household_navigation_until_sign_in(live, browser_page):
     expect(navigation).to_be_hidden()
 
 
+def test_mobile_selection_prepares_once_without_holding_up_the_recommendation(live, browser_page):
+    from playwright.sync_api import expect
+    base, _ = live
+    page = browser_page
+    page.add_init_script('window.KINI_PREPARE_RECOMMENDATIONS = true;')
+    pending = []
+    def prepare(route):
+        if not pending:
+            pending.append(route)
+        else:
+            route.fulfill(json={'prepared':True})
+    page.route('**/api/recommendations/prepare', prepare)
+    with page.expect_request(base + '/api/recommendations/prepare') as request:
+        open_recommend(page, base)
+    assert request.value.post_data_json == {'household_id': 1, 'participant_ids': [3]}
+    submit = page.get_by_role('button', name='맞춤 메뉴 추천받기', exact=True)
+    expect(submit).to_be_enabled()
+    with page.expect_response(base + '/api/recommendations'):
+        submit.click()
+    assert len(pending) == 1
+    # The first attempt was still in flight when the user asked for a menu.
+    # Replenish once for the next request, with the same participants.
+    with page.expect_response(lambda reply: reply.url == base + '/api/recommendations/prepare'
+                              and reply.status == 200) as next_response:
+        pending[0].fulfill(status=503, json={'error': 'unavailable'})
+    assert next_response.value.request.post_data_json == request.value.post_data_json
+    expect(page.get_by_role('button', name='다시 추천받기', exact=True)).to_be_enabled()
+    expect(page.get_by_role('heading', name='맞춤 메뉴 ·', exact=False)).to_be_visible()
+
+
 def test_mobile_and_fridge_share_recommendation_features(live, browser_page):
     from playwright.sync_api import expect
 
@@ -394,6 +424,9 @@ def test_recommendation_cards_show_three_recipes_with_photos_and_lightweight_cop
             for index, name in enumerate(menu)
         ],
     }
+    result['recommendations'][4].update(
+        ingredients=[{'name':'간장','quantity_g':10}],
+        source_preview={'names':['진간장'], 'snapshot':'a'*64, 'label_checks':['진간장']})
     replies = {
         'auth/login': {'access_token': 'synthetic-token', 'household_id': account, 'role': 'owner', 'expires_at': 4102444800},
         f'households/{account}': {'id': account, 'name': '합성 가구', 'members': [{'id': member, 'name': '엄마'}]},
@@ -443,7 +476,7 @@ def test_recommendation_cards_show_three_recipes_with_photos_and_lightweight_cop
                 pending_inspections.append((route, {'status': 'preparation_required', 'preparation': {
                     'snapshot': 'synthetic-snapshot', 'recipe_servings': 1,
                     'steps': replies['recipes/recipe:0/instructions']['steps'],
-                    'planned_servings': 2 if inspection_count == 1 else 1,
+                    'planned_servings': 2,
                     'published_nutrition_available': True,
                     'lines': [{'line_index': 0, 'name': '물', 'ingredient_id': 'ingredient:water',
                                'quantity_g': 10, 'ingredient_options': [
@@ -513,10 +546,38 @@ def test_recommendation_cards_show_three_recipes_with_photos_and_lightweight_cop
     expect(grid.locator('.recommendation-card-nutrition > p')).to_have_text(['1인분 영양', '1인분 영양', '영양 정보 미제공'])
     expect(grid.locator('article img')).to_have_count(3)
     expect(pager.get_by_text('2 / 10')).to_be_visible()
+    grid.get_by_role('button', name=f'{menu[4]} 조리법 확인').click()
+    quick = page.get_by_role('dialog', name=menu[4], exact=True)
+    quick_start = quick.get_by_role('button', name='이 재료로 조리 시작')
+    expect(quick_start).to_be_enabled()
+    expect(quick_start).to_be_in_viewport()
+    expect(quick.get_by_text('재료와 분량을 확인한 뒤 시작해 주세요.', exact=True)).to_be_visible()
+    expect(quick).not_to_contain_text('알레르기')
+    quick.locator('summary').filter(has_text='재료와 조리 순서').click()
+    expect(quick.locator('.recipe-ingredient-text')).to_have_text('간장 (진간장) 10g')
+    assert inspection_count == 0
+    if detail_device == 'fridge':
+        page.route('**/api/cooking-sessions', lambda route: route.fulfill(
+            status=400, json={'code':'preparation_refresh_required', 'error':'다시 확인해 주세요.'}), times=1)
+        with page.expect_request('**/cooking-sessions') as attempted, page.expect_request('**/preparation'):
+            quick_start.click()
+        assert attempted.value.post_data_json['preparation'] == {'confirmed':True, 'source_preview':'a'*64}
+        expect(quick_start).to_be_disabled()
+        pending, updated = pending_inspections.pop()
+        pending.fulfill(json=updated)
+        expect(quick.get_by_text('추천 이후 정보가 바뀌었어요.', exact=False)).to_be_visible()
+        expect(quick_start).to_be_enabled()
+        expect(quick).not_to_contain_text('알레르기')
+        assert not cooking_requests
+        inspection_count = 0
+    quick.get_by_role('button', name='닫기', exact=True).click()
     grid.get_by_role('button', name=f'{menu[3]} 조리법 확인').click()
     next_detail = page.get_by_role('dialog', name=menu[3], exact=True)
     expect(next_detail.get_by_role('img', name=f'{menu[3]} 완성 사진')).to_be_visible()
+    expect(next_detail.get_by_role('button', name='이 재료로 조리 시작')).to_be_disabled()
+    assert len(pending_inspections) == 1
     next_detail.get_by_role('button', name='닫기', exact=True).click()
+    pending_inspections.clear()
     for _ in range(8):
         next_page.click()
     expect(next_page).to_be_disabled()
@@ -570,9 +631,15 @@ def test_recommendation_cards_show_three_recipes_with_photos_and_lightweight_cop
     nutrition_labels = ['열량', '단백질', '탄수화물', '지방', '나트륨', '당류', '식이섬유']
     grid.get_by_role('button', name='식혜 팥빙수 조리법 확인').click()
     detail = page.get_by_role('dialog', name='식혜 팥빙수', exact=True)
+    expect(detail.get_by_text('재료·분량 기준 · 1인분 영양', exact=True)).to_be_visible()
     expect(detail.locator('.recipe-nutrition dt')).to_have_text(nutrition_labels)
     assert detail.evaluate('(dialog) => dialog.scrollWidth <= dialog.clientWidth')
+    start = detail.get_by_role('button', name='이 재료로 조리 시작')
+    expect(start).to_be_disabled()
+    expect(start).to_be_in_viewport()
+    assert len(pending_inspections) == 1
     page.keyboard.press('Escape')
+    pending_inspections.clear()
     if detail_device == 'mobile':
         page.set_viewport_size({'width': 390, 'height': 844})
     grid.get_by_role('button', name='식혜 팥빙수 조리법 확인').click()
@@ -590,9 +657,13 @@ def test_recommendation_cards_show_three_recipes_with_photos_and_lightweight_cop
     summary = disclosure.locator('summary').filter(has_text='재료와 조리 순서')
     expect(summary).to_be_visible()
     assert disclosure.get_attribute('open') is None
-    assert inspection_count == 0
+    expect(start).to_be_disabled()
+    assert inspection_count == 3
+    expected_inspections = 3
     if detail_device == 'mobile' and not missing_weight:
         page.keyboard.press('Escape')
+        pending_inspections.clear()
+        expected_inspections += 1
         page.get_by_text('냉장고 속 재료로 만들 수 있는 메뉴', exact=True).click()
         page.get_by_role('button', name=f'{menu[0]} 조리법 보기').click()
         detail.get_by_role('button', name='재료 확인', exact=True).click()
@@ -601,9 +672,25 @@ def test_recommendation_cards_show_three_recipes_with_photos_and_lightweight_cop
     ingredients = disclosure.locator('.recipe-ingredient-text')
     expect(ingredients).to_have_text('물 10g')
     expect(disclosure.locator('.cooking-instructions li')).to_have_text(['팥을 삶는다.'])
-    expect(disclosure.get_by_role('button', name='이 재료로 조리 시작')).to_have_count(0)
+    expect(start).to_be_disabled()
+    expect(start).to_be_in_viewport()
     assert len(pending_inspections) == 1
     pending, response = pending_inspections.pop()
+    if detail_device == 'fridge':
+        with page.expect_request('**/preparation'):
+            pending.fulfill(status=504, json={'ai_error_code': 'deadline_exceeded'})
+        expect(start).to_be_disabled()
+        assert len(pending_inspections) == 1
+        pending, response = pending_inspections.pop()
+        pending.fulfill(status=504, json={'ai_error_code': 'deadline_exceeded'})
+        expect(detail.get_by_text('재료 확인이 지연됐어요.', exact=False)).to_be_visible()
+        expect(ingredients).to_have_text('물 10g')
+        expect(start).to_be_disabled()
+        assert not cooking_requests
+        with page.expect_request('**/preparation'):
+            detail.get_by_role('button', name='다시 확인', exact=True).click()
+        pending, response = pending_inspections.pop()
+        expected_inspections += 2
     pending.fulfill(json=response)
     expect(ingredients).to_have_text('물 20g, 소금' if missing_weight else '물 20g, 소금 0.5g')
     expect(disclosure.locator('.recipe-ingredient:visible')).to_have_count(int(missing_weight))
@@ -617,7 +704,6 @@ def test_recommendation_cards_show_three_recipes_with_photos_and_lightweight_cop
     expect(photo).to_be_visible()
     expect(nutrition).to_be_visible()
     assert detail.evaluate('(dialog) => dialog.scrollWidth <= dialog.clientWidth')
-    start = disclosure.get_by_role('button', name='이 재료로 조리 시작')
     expect(start).to_be_enabled()
     if missing_weight:
         start.click()
@@ -626,10 +712,10 @@ def test_recommendation_cards_show_three_recipes_with_photos_and_lightweight_cop
         detail.get_by_role('spinbutton', name='소금 전체 사용량(g)').fill('0.5')
         expect(ingredients).to_have_text('물 20g, 소금 0.5g')
     summary.click()
-    expect(start).to_be_hidden()
+    expect(start).to_be_visible()
     summary.press('Enter')
     expect(start).to_be_visible()
-    assert inspection_count == 1
+    assert inspection_count == expected_inspections
     assert instruction_requests == []
     assert cooking_requests == []
     requests = []
@@ -963,12 +1049,8 @@ def test_header_groups_meal_reminders_without_requiring_microphone(live, browser
 
     enable = popup.get_by_role('button', name='이 기기 음성 알림 켜기', exact=True)
     enable.click()
-    expect(page.get_by_text('주소창 옆 사이트 설정에서 마이크 권한을 허용해 주세요.', exact=True)).to_be_visible()
-    assert page.evaluate('window.testMicAttempts') == 1
-
-    page.evaluate('window.testMicAllowed = true')
-    enable.click()
     expect(popup.get_by_role('button', name='이 기기 음성 알림 끄기', exact=True)).to_be_visible()
+    assert page.evaluate('window.testMicAttempts') == 0
 
     groups.last.get_by_role('button', name='기록하기', exact=True).click()
     form = page.get_by_role('dialog', name='식사 기록 확인')
@@ -1795,8 +1877,9 @@ def test_menu_voice_egg_and_shopping_changes_reach_confirmed_request(live,browse
     request_recommend(page)
     page.evaluate('window.testCookingVoice.autoFinish = true')
     mic=page.get_by_role('button',name='음성 서비스',exact=True)
-    mic.click()
     def speak():
+        expect(mic).to_have_attribute('aria-pressed','false')
+        mic.click()
         expect(mic).to_have_attribute('title', '듣는 중 · 중지')
         page.evaluate('''() => {window.testCookingVoice.speaking=true;
           setTimeout(()=>{window.testCookingVoice.speaking=false;},180);}''')
@@ -1829,7 +1912,9 @@ def test_default_menu_voice_asks_and_confirms_before_new_recommendation(live,bro
     mic = page.get_by_role('button', name='음성 서비스', exact=True)
     page.on('request',lambda r:posts.append(r.post_data_json) if r.method=='POST' and r.url.endswith('/api/recommendations') else None)
     def check_stage(route, label):
-        assert mic.get_attribute('title') == f'{label} · 중지'
+        assert mic.get_attribute('title') == label
+        assert mic.is_disabled()
+        assert page.evaluate('testCookingVoice.opened === testCookingVoice.stopped')
         assert page.locator('#menu-voice-status').inner_text() == label
         assert mic.locator('#voice-nav-phase').inner_text() == {
             '음성 인식 중':'인식 중', '조건 확인 중':'조건 확인', '안내 소리 준비 중':'재생 준비',
@@ -1845,6 +1930,9 @@ def test_default_menu_voice_asks_and_confirms_before_new_recommendation(live,bro
     page.evaluate('''() => {window.testCookingVoice.speaking=true;
       setTimeout(()=>{window.testCookingVoice.speaking=false;},180);}''')
     page.get_by_role('button',name='이 조건으로 다시 추천',exact=True).wait_for()
+    expect(mic).to_have_attribute('aria-pressed','false')
+    assert page.evaluate('testCookingVoice.opened === testCookingVoice.stopped && testCookingVoice.opened === 1')
+    mic.click()
     expect(mic).to_have_attribute('title', '듣는 중 · 중지')
     assert len(posts)==1
     assert page.get_by_label('조리 제한 시간 (분)').input_value()=='30'
@@ -1853,13 +1941,13 @@ def test_default_menu_voice_asks_and_confirms_before_new_recommendation(live,bro
         page.evaluate('''() => {window.testCookingVoice.speaking=true;
           setTimeout(()=>{window.testCookingVoice.speaking=false;},180);}''')
     assert changed.value.status==201
-    expect(mic).to_have_attribute('title', '음성 안내 중 · 중지')
+    expect(mic).to_have_attribute('title', '안내를 끊고 말하기')
     page.evaluate('window.testCookingVoice.finishPlayback()')
     expect(mic).to_have_attribute('aria-pressed', 'false')
     assert len(posts)==2 and posts[-1]['required_ingredients']==['두부']
     assert posts[-1]['nutrition_focus']==['higher_fiber'] and posts[-1]['excluded_recipe_ids']==[]
     assert page.get_by_label('조리 제한 시간 (분)').input_value()=='20'
-    assert page.evaluate('window.testCookingVoice.stopped')==1
+    assert page.evaluate('window.testCookingVoice.stopped')==2
 
 
 def test_menu_voice_empty_result_speaks_and_shows_attempted_conditions(live,browser_page,monkeypatch):
@@ -1880,6 +1968,9 @@ def test_menu_voice_empty_result_speaks_and_shows_attempted_conditions(live,brow
       setTimeout(()=>{window.testCookingVoice.speaking=false;},180);}''')
     page.get_by_role('button',name='이 조건으로 다시 추천',exact=True).wait_for()
     utterance['text']='좋아'
+    expect(mic).to_have_attribute('aria-pressed','false')
+    mic.click()
+    expect(mic).to_have_attribute('title', '듣는 중 · 중지')
     with page.expect_response(lambda r:r.url.endswith('/api/recommendations') and r.request.method=='POST') as changed:
         page.evaluate('''() => {window.testCookingVoice.speaking=true;
           setTimeout(()=>{window.testCookingVoice.speaking=false;},180);}''')
@@ -1931,7 +2022,7 @@ def test_menu_voice_failures_keep_visible_recommendations_and_draft(live, browse
     }))
     page.route('**/api/recommendations/speech', lambda route: route.fulfill(status=503, json={'error': 'unavailable'}))
     speak()
-    expect(page.locator('#menu-voice-status')).to_contain_text('안내 소리를 재생하지 못했어요. 화면의 변경안을 확인하고 말씀해 주세요.')
+    expect(page.locator('#menu-voice-status')).to_contain_text('안내 소리를 재생하지 못했어요. 화면에서 답변을 확인해 주세요.')
     page.get_by_role('button', name='이 조건으로 다시 추천', exact=True).wait_for()
     assert results.all_text_contents() == initial
     page.unroute(refinements)
@@ -1998,7 +2089,7 @@ def test_inventory_recipe_shows_all_steps_and_connects_to_voice_api(live, browse
     toggle = dialog.locator('.recipe-steps > summary').filter(has_text='조리 순서 확인')
     instructions = dialog.locator('.cooking-instructions')
     start = dialog.get_by_role('button', name='조리 시작', exact=True)
-    confirm = dialog.get_by_role('checkbox', name='사용할 재료·분량과 알레르기 조건을 확인했습니다')
+    confirm = dialog.get_by_role('checkbox', name='사용할 재료와 분량을 확인했습니다')
     assert not instructions.is_visible()
     toggle.click()
     assert instructions.get_by_role('listitem').all_text_contents() == steps
@@ -2037,6 +2128,9 @@ def test_inventory_recipe_shows_all_steps_and_connects_to_voice_api(live, browse
         assert not writes
         return
 
+    assert page.evaluate('window.testCookingVoice.opened') == 0
+    page.evaluate('window.testCookingVoice.welcomeHeard = true')
+    page.get_by_role('button', name='음성 서비스', exact=True).click()
     cooking.get_by_text('듣는 중', exact=True).wait_for()
     assert page.evaluate('window.testCookingVoice.opened') == 1
     page.evaluate("""
@@ -2061,13 +2155,16 @@ def test_inventory_recipe_shows_all_steps_and_connects_to_voice_api(live, browse
     assert not writes
 
 
-@pytest.mark.parametrize('optional', [True, False])
-def test_v2_fridge_opens_the_review_without_requiring_microphone(live, browser_page, optional):
+@pytest.mark.parametrize('optional,device,width,height', [
+    (True, 'fridge', 820, 1180), (False, 'fridge', 820, 1180),
+    (False, 'mobile', 390, 844), (False, 'fridge', 1280, 820),
+])
+def test_v2_fridge_opens_the_review_without_requiring_microphone(live, browser_page, optional, device, width, height):
     from playwright.sync_api import expect
 
     base, _ = live
     page = browser_page
-    page.set_viewport_size({'width': 820, 'height': 1180})
+    page.set_viewport_size({'width': width, 'height': height})
     page.add_init_script("window.KINI_DB_CONTRACT='lg_kini_v2'")
     account = '10000000-0000-4000-8000-000000000001'
     member = '10000000-0000-4000-8000-000000000002'
@@ -2076,14 +2173,18 @@ def test_v2_fridge_opens_the_review_without_requiring_microphone(live, browser_p
     recipe_id = 'inventory-review-tofu'
     recipe_name = '두부 채소볶음'
     recipe = {'name': recipe_name, 'external_id': recipe_id, 'nutrition': {},
-              'ingredients_text': '두부 100g, 소금 적당량', 'steps': ['두부를 자른다.'],
+              'ingredients_text': '두부 100g, 소금 적당량',
+              'steps': ['두부를 자른다.'] + [f'준비한 채소 {i}번째를 넣어 볶는다.' for i in range(1, 21)],
               'missing_cooking_weights': [{'line_index': 1, 'name': '소금', 'optional': optional}]}
+    if not optional:
+        recipe['image_url'] = base + '/static/images/ingredients/tofu.webp'
     result = {'status': 'recommendations_available', 'request_id': request_id,
               'recommendations': [{'recipe_id': recipe_id, 'name': recipe_name}]}
     writes = []
     start_payloads = []
     profile_updates = []
     saved_reviews = []
+    eaten = []
     replies = {
         'auth/login': {'access_token': 'synthetic-token', 'household_id': account,
                        'role': 'owner', 'expires_at': 4102444800},
@@ -2122,8 +2223,26 @@ def test_v2_fridge_opens_the_review_without_requiring_microphone(live, browser_p
         elif path == f'cooking-sessions/{cooking_id}/review':
             saved_reviews.append(route.request.post_data_json)
             route.fulfill(json={'status': 'cooking_saved', 'review': {
-                'estimation_label': '프로필 기준 추정 섭취량', 'portions': [],
+                'defer_intake': True, 'portions': [],
             }})
+        elif path == 'reports/nutrition':
+            today=page_date
+            pending = {'session_id':cooking_id,'cooked_on':today,'meal_slot':'dinner','menu_name':recipe_name,
+                       'changes':([{'name':'양파','operation':'set','quantity':2,'unit':'개'},
+                                   {'name':'소시지','operation':'set','quantity':2,'unit':'개',
+                                    'is_new':True,'input_facts':{'input_g':76,'grams_per_unit':38,
+                                        'reference_name':'프랑크소시지',
+                                        'nutrition':{'energy_kcal':183.16,'protein_g':10.9516}}},
+                                   {'name':'버섯','operation':'add','quantity':1,'unit':'팩',
+                                    'weight_unknown':True}] if optional else []),
+                       'energy_unavailable': optional,
+                       'members':[{'member_id':member,'name':'엄마','ratio':.5},{'member_id':'dad','name':'아빠','ratio':.5}]}
+            route.fulfill(json={'household_id':account,'members':[], 'start_date':today, 'end_date':today,
+                'nutrition_totals':{},'history':{'household_id':account,'records':[],'total':0,'offset':0},
+                'pending_cooking': [pending] if saved_reviews and not eaten else []})
+        elif path == f'cooking-sessions/{cooking_id}/eat':
+            eaten.append(route.request.post_data_json)
+            route.fulfill(status=201,json={'status':'saved','record_ids':['ME1','ME2']})
         else:
             if path in ('recommendations', 'cooking-sessions'):
                 writes.append(path)
@@ -2131,14 +2250,15 @@ def test_v2_fridge_opens_the_review_without_requiring_microphone(live, browser_p
                 start_payloads.append(route.request.post_data_json)
             route.fulfill(status=401 if path == 'auth/session' else 200, json=replies.get(path, {}))
 
+    page_date = datetime.now(timezone(timedelta(hours=9))).date().isoformat()
     page.route('**/api/**', synthetic_api)
-    page.goto(base + '/fridge#recommend')
+    page.goto(f'{base}/{device}#recommend')
     sign_in(page)
     page.get_by_role('checkbox', name='전체 선택').check()
     page.get_by_text('냉장고 속 재료로 만들 수 있는 메뉴', exact=True).click()
     page.get_by_role('button', name=f'{recipe_name} 조리법 보기').click()
     dialog = page.get_by_role('dialog')
-    dialog.get_by_role('checkbox', name='사용할 재료·분량과 알레르기 조건을 확인했습니다').check()
+    dialog.get_by_role('checkbox', name='사용할 재료와 분량을 확인했습니다').check()
     start = dialog.get_by_role('button', name='조리 시작')
     if optional:
         expect(dialog.get_by_role('spinbutton', name='소금 사용량 (g)')).to_be_hidden()
@@ -2147,11 +2267,16 @@ def test_v2_fridge_opens_the_review_without_requiring_microphone(live, browser_p
         expect(start).to_be_disabled()
         dialog.get_by_role('spinbutton', name='소금 사용량 (g)').fill('1.25')
     start.click()
-    page.wait_for_url(base + '/fridge#cook')
+    page.wait_for_url(f'{base}/{device}#cook')
     cooking = page.locator('[data-view=cook]')
     expect(cooking.get_by_text('음성 서비스 연결 대기 중', exact=True)).to_have_count(0)
     expect(cooking.get_by_text('재료와 조리 순서', exact=True)).to_be_visible()
-    expect(cooking.locator('.cooking-menu img')).to_have_count(0)
+    photo = cooking.locator('.cooking-menu img')
+    if 'image_url' in recipe:
+        expect(photo).to_be_visible()
+        cooking_size = photo.evaluate('img => [img.clientWidth, img.clientHeight]')
+    else:
+        expect(photo).to_have_count(0)
     expect(cooking.locator('#cooking-guide-steps')).to_be_visible()
     expect(cooking.locator('#cooking-guide-steps .recipe-ingredient-text')).to_have_text(
         '두부 100g, 소금 (분량 미입력)' if optional else '두부 100g, 소금 1.25g')
@@ -2159,57 +2284,151 @@ def test_v2_fridge_opens_the_review_without_requiring_microphone(live, browser_p
     page.evaluate('''() => {
       window.bottomCookingCapture={opened:0,stopped:0};
       window.originalCookingCapture=window.createCookingVoice;
-      window.createCookingVoice=options=>({start(){bottomCookingCapture.opened++;options.onStatus('듣는 중','합성 조리 답변');},stop(){bottomCookingCapture.stopped++;}});
+      window.createCookingVoice=options=>({
+        display:{phase:'listening'},
+        start(){
+          bottomCookingCapture.opened++;
+          window.cookingCallbacks = options;
+          window.simulateCookingVoice=(phase,label)=>{
+            this.display.phase=phase;
+            options.onStatus(label,'합성 조리 답변');
+          };
+          simulateCookingVoice('listening','듣는 중');
+        },
+        stop(){bottomCookingCapture.stopped++;}
+      });
     }''')
     nav_voice=page.get_by_role('button',name='음성 서비스',exact=True)
+    command = cooking.get_by_role('textbox', name='조리 변경 또는 질문')
+    command.fill('입력 중인 질문')
+    original_input = command.element_handle()
+    def position():
+        return original_input.evaluate('''async input => {
+            await new Promise(requestAnimationFrame);
+            return [scrollY, input.getBoundingClientRect().top, input.isConnected];
+        }''')
+    page.evaluate('window.scrollTo(0, document.documentElement.scrollHeight)')
+    before = position()
+    assert before[0] > 0
     nav_voice.click()
+    assert position() == before
     expect(nav_voice).to_have_attribute('aria-pressed','true')
     expect(cooking.get_by_role('button', name='음성 입력 중지', exact=True)).to_have_count(0)
     expect(page.locator('#voice-nav-reply')).to_contain_text('합성 조리 답변')
+    page.evaluate("cookingCallbacks.onTranscript('양파는 언제 넣어?')")
+    page.evaluate("simulateCookingVoice('thinking','답변 준비 중')")
+    assert position() == before
+    expect(nav_voice).to_be_disabled()
+    # The cook can scroll back to a step while waiting for the reply.
+    page.evaluate('window.scrollBy(0, -180)')
+    reading = position()
+    assert 0 < reading[0] < before[0]
+    page.evaluate("cookingCallbacks.onReply('두부를 자른 다음에 넣어 주세요.')")
+    page.evaluate("simulateCookingVoice('speaking','음성 안내 중')")
+    assert position() == reading
+    expect(cooking.get_by_role('log')).to_contain_text('두부를 자른 다음에 넣어 주세요.')
+    expect(nav_voice).to_be_enabled()
+    nav_voice.click()
+    expect(nav_voice).to_have_attribute('data-voice-phase','listening')
+    assert page.evaluate('window.bottomCookingCapture')=={'opened':2,'stopped':1}
     nav_voice.click()
     expect(nav_voice).to_have_attribute('aria-pressed','false')
-    assert page.evaluate('window.bottomCookingCapture')=={'opened':1,'stopped':1}
+    page.evaluate("""() => {
+      window.dispatchEvent(new Event('online'));
+      navigator.mediaDevices.dispatchEvent(new Event('devicechange'));
+    }""")
+    assert page.evaluate('window.bottomCookingCapture')=={'opened':2,'stopped':2}
+    assert position() == reading
+    nav_voice.click()
+    page.evaluate("cookingCallbacks.onStatus('', '', true)")
+    assert position() == reading
+    expect(command).to_have_value('입력 중인 질문')
     page.evaluate('() => {window.createCookingVoice=window.originalCookingCapture;}')
     cooking.get_by_role('button', name='조리 완료', exact=True).click()
-    expect(cooking.get_by_role('heading', name='조리 종료 요약')).to_be_visible()
     expect(cooking.locator('.cooking-menu .badge')).to_have_text('조리 완료')
-    expect(cooking.locator('.cooking-review-recipe')).to_have_count(0)
-    expect(cooking.get_by_role('button', name='확인하고 조리 기록 저장')).to_be_visible()
-    assert writes == ['recommendations', 'cooking-sessions', 'start', 'complete']
+    assert page.evaluate('window.scrollY') == 0
+    if 'image_url' in recipe:
+        expect(photo).to_be_visible()
+        assert photo.evaluate('img => [img.clientWidth, img.clientHeight]') == cooking_size
+    else:
+        expect(photo).to_have_count(0)
+    expect(cooking.get_by_role('heading',name='재료 사용량 확인')).to_be_visible()
+    expect(cooking.locator('.cooking-review-recipe, .cooking-review-composer')).to_have_count(0)
+    expect(cooking.get_by_role('button',name='조리 취소')).to_be_hidden()
+    expect(nav_voice).to_be_disabled()
+    assert not saved_reviews and not eaten
+    cooking.get_by_role('button',name='조리로 돌아가기').click()
+    expect(cooking.locator('.cooking-menu .badge')).to_have_text('조리 중')
+    expect(cooking.get_by_text('두부를 자른다.', exact=True)).to_be_visible()
+    expect(nav_voice).to_be_enabled()
+    expect(cooking.locator('.cooking-edit')).to_have_count(0)
+    cooking.get_by_role('button', name='조리 완료', exact=True).click()
+    expect(cooking.get_by_role('heading',name='재료 사용량 확인')).to_be_visible()
+    assert not saved_reviews and not eaten
     if optional:
         expect(cooking.get_by_text('조리 시작 시 사용량 미입력 · 소금')).to_be_visible()
         assert 'missing_weights_g' not in start_payloads[0]
-        warning = cooking.get_by_text('엄마의 평소 식사량을 입력하고 저장해 주세요.')
-        expect(warning).to_be_visible()
-        leftovers = cooking.get_by_role('spinbutton', name='남겨둘 음식 (%)')
-        leftovers.fill('25')
-        save_review = cooking.get_by_role('button', name='확인하고 조리 기록 저장')
-        save_review.click()
-        servings = cooking.get_by_role('spinbutton', name='엄마 평소 식사량 (인분)')
-        expect(servings).to_be_focused()
+        expect(cooking.get_by_text('엄마의 평소 식사량을 입력하고 저장해 주세요.')).to_be_visible()
         assert not saved_reviews
-        save_servings = cooking.get_by_role('button', name='엄마 평소 식사량 저장')
+        servings = cooking.get_by_role('spinbutton', name='엄마 평소 식사량 (인분)')
         servings.fill('0')
+        save_servings = cooking.get_by_role('button', name='엄마 평소 식사량 저장')
         save_servings.click()
         assert not servings.evaluate('(input) => input.validity.valid')
         assert not profile_updates
         servings.fill('0.5')
         save_servings.click()
-        expect(cooking.get_by_text('평소 0.5인분')).to_be_visible()
-        expect(warning).to_have_count(0)
-        expect(leftovers).to_have_value('25')
-        save_review.click()
-        expect(cooking.get_by_role('button', name='식사 완료', exact=True)).to_be_visible()
-        expect(cooking.locator('.cooking-menu .badge')).to_have_text('식사 완료 대기')
-        expect(cooking.locator('#cooking-guide-steps')).to_have_count(0)
-        expect(cooking.get_by_role('button', name='조리 취소', exact=True)).to_have_count(0)
-        expect(cooking.get_by_role('button', name='메뉴 추천으로', exact=True)).to_be_visible()
+        expect(save_servings).to_have_count(0)
+        expect(cooking.get_by_text('함께 먹는 가족',exact=True)).to_have_count(0)
         assert profile_updates == [{'habitual_servings': .5}]
-        assert len(saved_reviews) == 1
-        assert saved_reviews[0]['context_version'] == 'b' * 64
-        assert saved_reviews[0]['capture']['leftover_ratio'] == .25
     else:
         assert start_payloads[0]['missing_weights_g'] == {'1': 1.25}
+    cooking.get_by_role('button',name='조리 기록 저장', exact=True).click()
+    page.wait_for_url(f'{base}/{device}#home')
+    expect(cooking.get_by_role('heading', name='조리 종료 요약')).to_have_count(0)
+    assert len(saved_reviews) == 1 and saved_reviews[0]['defer_intake'] is True
+    assert saved_reviews[0]['context_version'] == ('b' if optional else 'a')*64
+    assert not eaten
+    page.get_by_role('button',name='식사 기록하기',exact=True).click()
+    page.wait_for_url(f'{base}/{device}#report')
+    intake = page.get_by_role('button',name='섭취량 입력',exact=True)
+    expect(intake).to_be_in_viewport()
+    box = page.locator('.pending-intakes')
+    expect(page.locator('.pending-intakes + .nutrition-bottom h2')).to_have_text('최근 가족 식사 기록')
+    assert box.evaluate("""box => box.previousElementSibling.textContent.includes('우리 가족 영양 밸런스') ||
+                           box.previousElementSibling.textContent.includes('가족 맞춤 영양 보완 메뉴')""")
+    for width in (390, 820):
+        page.set_viewport_size({'width': width, 'height': 840})
+        assert box.evaluate("""box => {
+            const right = box.getBoundingClientRect().right - parseFloat(getComputedStyle(box).paddingRight);
+            return Math.abs(right - box.querySelector('button').getBoundingClientRect().right) < 2 &&
+                   box.scrollWidth <= box.clientWidth;
+        }""")
+    intake.click()
+    expect(dialog.get_by_text(page_date + ' · 저녁',exact=True)).to_be_visible()
+    expect(dialog).to_contain_text('같은 날 같은 끼니에 기록한 음식이 있으면 함께 저장돼요.')
+    expect(dialog.locator('input[type="date"], input[type="time"], select')).to_have_count(0)
+    if optional:
+        expect(dialog.get_by_text('양파 총 2개',exact=True)).to_be_visible()
+        expect(dialog.get_by_text('소시지 2개 추가',exact=True)).to_be_visible()
+        dialog.get_by_text('프랑크소시지 1개 약 38g 기준 · 76g · 183.2 kcal',exact=True).click()
+        expect(dialog.get_by_text('11 g',exact=True)).to_be_visible()
+        assert dialog.locator('.batch-ingredient-nutrition').evaluate('el => el.scrollWidth <= el.clientWidth')
+        expect(dialog.get_by_text('중량 미확인',exact=True)).to_be_visible()
+        expect(dialog.get_by_text('이 요리의 열량은 합계에 포함되지 않아요.',exact=False)).to_be_visible()
+    else:
+        expect(dialog.get_by_text('조리 중 바꾼 재료가 없어요.',exact=True)).to_be_visible()
+        expect(dialog.get_by_text('이 요리의 열량은 합계에 포함되지 않아요.',exact=False)).to_have_count(0)
+    dialog.get_by_role('spinbutton',name='엄마 (%)').fill('60')
+    save = dialog.get_by_role('button',name='식사 기록 저장')
+    expect(save).to_be_disabled()
+    dialog.get_by_role('spinbutton',name='엄마 (%)').fill('30')
+    expect(dialog.get_by_text('먹은 양 80% · 남은 음식 20%')).to_be_visible()
+    save.click()
+    expect(dialog).not_to_be_visible()
+    expect(page.get_by_text('섭취량 입력 대기')).to_have_count(0)
+    assert len(eaten)==1 and eaten[0]['percentages']==[{'member_id':member,'percent':30},{'member_id':'dad','percent':50}]
+    assert set(eaten[0]) == {'request_id', 'confirmed', 'percentages'}
 
 
 @pytest.mark.parametrize('viewport_width', [390, 1280])
@@ -2658,6 +2877,9 @@ def test_member_meals_page_by_three(live, browser_page, device, width):
         rows = [dict(record_id=i, recipe_name=f'식사 {i}', meal_type='lunch', meal_date='2026-12-15',
                      items=[dict(member_name='엄마', servings=1)], nutrition_totals={'energy_kcal': 100 + i})
                 for i in range(offset + 1, min(offset + limit, total) + 1)]
+        if not offset:
+            rows[0]['items'] = [dict(member_name='엄마', name='밥', servings=1),
+                                dict(member_name='엄마', name='된장국', servings=.5)]
         route.fulfill(json=dict(household_id=1, records=rows, offset=offset, limit=limit, total=total,
                                 has_more=offset + limit < total))
 
@@ -2675,6 +2897,8 @@ def test_member_meals_page_by_three(live, browser_page, device, width):
         assert abs(left['x'] + right['x'] + right['width'] - 2 * parent['x'] - parent['width']) < 3
 
     expect(rows).to_have_text(['식사 1', '식사 2', '식사 3'])
+    expect(card.get_by_text('엄마 · 밥 · 1인분',exact=True)).to_be_visible()
+    expect(card.get_by_text('엄마 · 된장국 · 0.5인분',exact=True)).to_be_visible()
     expect(previous).to_be_disabled()
     assert_centered_pager()
     expect(page.get_by_text('보완이 필요한 영양소', exact=True)).to_have_count(0)
@@ -2906,7 +3130,7 @@ def test_operating_inventory_uses_saved_units_for_add_edit_and_display(live, bro
          'quantity': quantity, 'quantity_g': grams, 'received_at': '2026-12-06'}
         for index, (name, quantity, unit, grams) in enumerate([
             ('달걀', 4, '개', 240), ('우유', 500, 'ml', None), ('당근', 500, 'g', 500),
-            ('물', .75, 'L', None),
+            ('물', .75, 'L', None), ('두부', 2 / 3, '팩', 200), ('베이컨', .03, '개', 3),
         ], 2)
     ]
     replies = {
@@ -2914,17 +3138,21 @@ def test_operating_inventory_uses_saved_units_for_add_edit_and_display(live, bro
         f'households/{account}': {'id': account, 'name': '합성 가구', 'members': []},
         'inventory/normalize': {'ingredient': {'ingredient_id': 'ingredient:tofu'}, 'conversion': {'quantity_g': None}},
     }
-    additions, edits = [], []
+    additions, edits, confirmations = [], [], []
 
     def synthetic_api(route):
         path = route.request.url.split('/api/', 1)[1].split('?', 1)[0]
         if path == 'data/inventory':
             route.fulfill(json={'items': stock})
+        elif path.endswith('/capacity'):
+            confirmations.append(route.request.post_data_json)
+            route.fulfill(json={'status': 'saved'})
         elif path == 'data/inventory/stock-in':
             body = route.request.post_data_json
             additions.append(body)
             stock.append({'id': '10000000-0000-4000-8000-000000000008', 'name': '두부',
-                          'quantity': body['quantity'], 'unit': body['unit'], 'quantity_g': None})
+                          'quantity': body['quantity'], 'unit': body['unit'],
+                          'quantity_g': body['quantity'] * body['package_capacity']['amount']})
             route.fulfill(json={'status': 'applied', 'inventory_item_id': stock[-1]['id']})
         elif route.request.method == 'PATCH':
             body = route.request.post_data_json
@@ -2940,10 +3168,20 @@ def test_operating_inventory_uses_saved_units_for_add_edit_and_display(live, bro
     sign_in(page)
     page.get_by_role('button', name='상세보기', exact=True).click()
     table = page.get_by_role('table', name='보유 식재료 목록')
-    for amount in ('4개', '500ml', '500g', '0.8L'):
+    for amount in ('4개 (240g)', '500ml', '500g', '0.8L', '0.7팩 (200g)'):
         expect(table.locator('td[data-label="수량"]', has_text=amount)).to_have_text(amount)
+    search = page.get_by_role('searchbox', name='식재료 검색')
+    search.fill('베이컨')
+    expect(table.locator('td[data-label="수량"]')).to_have_text('0.1개 미만 (3g)')
+    search.fill('')
 
     dialog = page.get_by_role('dialog')
+    page.get_by_role('button', name='두부 수정', exact=True).click()
+    expect(dialog.get_by_label('수량', exact=True)).to_have_value('0.7')
+    dialog.get_by_label('1팩당 중량 (g, 선택)').fill('320')
+    dialog.get_by_role('button', name='변경 저장').click()
+    expect(dialog).not_to_be_visible()
+    assert not edits and confirmations[0]['package_capacity']['amount'] == 320
     page.get_by_role('button', name='물 수정', exact=True).click()
     expect(dialog.get_by_label('수량', exact=True)).to_have_value('0.75')
     dialog.get_by_role('button', name='취소', exact=True).click()
@@ -2953,7 +3191,7 @@ def test_operating_inventory_uses_saved_units_for_add_edit_and_display(live, bro
     dialog.get_by_label('수량', exact=True).fill('2.555')
     dialog.get_by_label('단위', exact=True).select_option('개')
     dialog.get_by_role('button', name='변경 저장').click()
-    expect(table.locator('td[data-label="수량"]', has_text='2.6개')).to_have_text('2.6개')
+    expect(table.locator('td[data-label="수량"]', has_text='2.6개')).to_have_text('2.6개 (중량 미확인)')
     assert len(edits) == 1 and (edits[0]['quantity'], edits[0]['unit']) == (2.555, '개')
     assert edits[0]['client_event_id']
 
@@ -2961,9 +3199,12 @@ def test_operating_inventory_uses_saved_units_for_add_edit_and_display(live, bro
     dialog.get_by_label('등록할 정확한 재료명').fill('두부')
     dialog.get_by_label('수량', exact=True).fill('2')
     dialog.get_by_label('단위', exact=True).select_option('모')
+    dialog.get_by_label('1모당 중량 (g, 선택)').fill('360')
     dialog.get_by_role('checkbox', name='재료명·수량·단위를 확인했습니다').check()
     dialog.get_by_role('button', name='입고 확정').click()
-    expect(table.locator('td[data-label="수량"]', has_text='2모')).to_have_text('2모')
+    search.fill('두부')
+    expect(table.locator('td[data-label="수량"]', has_text='2모')).to_have_text('2모 (720g)')
+    assert additions[0]['package_capacity']['amount'] == 360
     assert len(additions) == 1 and (additions[0]['quantity'], additions[0]['unit']) == (2, '모')
     assert 'quantity_g' not in additions[0]
 
@@ -2979,7 +3220,7 @@ def test_inventory_vision_photos_keep_catalog_fallback(live, browser_page, devic
     prefix = 'https://synthetic.supabase.co/storage/v1/object/sign/fridge-photos/F000001/c1/'
     photos = {'I000001':prefix+'obj_1.jpg?token=test', 'I000002':prefix+'obj_2.jpg?token=test'}
     items = [dict(id=f'I{n:06}', ingredient_id='apple', name='사과', quantity=n, unit='개',
-                  received_at='2026-12-06', image_url=catalog) for n in range(1,4)]
+                  quantity_g=n * (100+n), received_at='2026-12-06', image_url=catalog) for n in range(1,4)]
     items[1]['received_at'] = '2026-12-05T15:00:00Z'
     items[2]['received_at'] = '2026-12-06T14:59:59Z'
     items += [
@@ -3004,14 +3245,14 @@ def test_inventory_vision_photos_keep_catalog_fallback(live, browser_page, devic
     sign_in(page)
     cards = page.locator('.inventory-card-grid .inventory-card')
     expect(page.locator('#inventory-results .pagination .data-note')).to_contain_text('/ 5개')
-    expect(cards.first.locator('.inventory-card-amount')).to_have_text('6개')
+    expect(cards.first.locator('.inventory-card-amount')).to_have_text('6개 (614g)')
     expect(cards.first.locator('img')).to_have_attribute('src',photos['I000001'])
     with page.expect_response(lambda r: r.url == photos['I000002']) as failed:
         cards.first.click()
     assert failed.value.status == 404
     grouped = page.get_by_role('dialog', name='사과', exact=True)
-    expect(grouped.get_by_text('6개',exact=True)).to_be_visible()
-    expect(grouped.locator('.inventory-lot-info strong')).to_have_text(['1개','2개','3개'])
+    expect(grouped.get_by_text('6개 (614g)',exact=True)).to_be_visible()
+    expect(grouped.locator('.inventory-lot-info strong')).to_have_text(['1개 (101g)','2개 (204g)','3개 (309g)'])
     expect(grouped.get_by_role('checkbox')).to_have_count(3)
     assert grouped.evaluate('el => el.scrollWidth <= el.clientWidth')
     images = grouped.locator('.inventory-lots .inventory-item-photo')
@@ -3081,7 +3322,7 @@ def test_operating_inventory_card_and_table_show_lot_details(live, browser_page,
     storage_badge = card.locator('.badge').inner_text()
     card.press('Enter')
     detail = page.get_by_role('dialog', name='콩', exact=True)
-    for value in ('두류', '3개', '2026-12-06'):
+    for value in ('두류', '3개 (중량 미확인)', '2026-12-06'):
         expect(detail.get_by_text(value, exact=True)).to_be_visible()
     expect(detail.locator('.inventory-popup-storage .badge')).to_have_text(storage_badge)
     storage = detail.get_by_role('checkbox', name='장기보관 식재료', exact=True)
@@ -3162,6 +3403,40 @@ def test_operating_inventory_card_and_table_show_lot_details(live, browser_page,
     assert edits[0]['quantity'] == 3 and edits[0]['name'] == '우리집 콩' and 'unit' not in edits[0]
 
 
+@pytest.mark.parametrize('device,flags', [
+    ('mobile', {}),
+    ('fridge', {'needs_name': {'moved': False, 'string': 'true', 'number': 1}, 'new_unknown_count': 0}),
+])
+def test_unknown_fridge_manual_review_without_name_prompt(live, browser_page, device, flags):
+    from playwright.sync_api import expect
+    base, _ = live
+    page = browser_page
+    page.add_init_script("window.KINI_DB_CONTRACT='lg_kini_v2'")
+    account = '10000000-0000-4000-8000-000000000001'
+    crop = page.evaluate("document.createElement('canvas').toDataURL('image/jpeg')")
+    responses = {
+        'auth/login': {'access_token':'synthetic', 'household_id':account, 'role':'owner', 'expires_at':4102444800},
+        f'households/{account}': {'id':account, 'name':'합성 가구', 'members':[]},
+        'data/inventory': {'items':[]},
+        'fridges/unknown-objects': {'objects':['moved','string','number'], 'shared':True, **flags},
+    }
+    def synthetic_api(route):
+        path = route.request.url.split('/api/', 1)[1]
+        if path.startswith('fridges/unknown-objects?photo='):
+            route.fulfill(json={'url':crop})
+        else:
+            route.fulfill(status=401 if path == 'auth/session' else 200, json=responses.get(path, {}))
+    page.route('**/api/**', synthetic_api)
+    page.goto(f'{base}/{device}#inventory')
+    sign_in(page)
+    card = page.locator('#fridge-review')
+    popup = page.get_by_role('dialog', name='사진 속 물건을 확인해 주세요')
+    expect(card.get_by_role('img')).to_have_count(3)
+    expect(popup).to_be_hidden()
+    card.get_by_role('button', name='등록', exact=True).first.click()
+    expect(popup.get_by_label('물건 이름', exact=True)).to_be_visible()
+
+
 @pytest.mark.parametrize('device', ['mobile', 'fridge'])
 def test_unknown_fridge_popup_delays_and_registers_each_object(live, browser_page, device):
     from base64 import b64decode
@@ -3178,7 +3453,7 @@ def test_unknown_fridge_popup_delays_and_registers_each_object(live, browser_pag
         f'households/{account}': {'id':account, 'name':'합성 가구', 'members':[]},
         'data/inventory': {'items':[]},
     }
-    objects, writes, deferred = ['crop1', 'crop2', 'crop3', 'crop4'], [], ['crop4']
+    objects, writes, deferred = ['crop3', 'crop1', 'crop2', 'crop4'], [], ['crop4']
     def synthetic_api(route):
         path = route.request.url.split('/api/', 1)[1]
         if path == 'fridges/unknown-objects' and route.request.method == 'POST':
@@ -3189,7 +3464,9 @@ def test_unknown_fridge_popup_delays_and_registers_each_object(live, browser_pag
                 objects.remove(writes[-1]['object_id'])
             route.fulfill(json={'status':'applied'})
         elif path == 'fridges/unknown-objects':
+            needs_name = {key: key in ('crop1', 'crop2') and key not in deferred for key in objects}
             route.fulfill(json={'objects':objects,'deferred':deferred,'shared':True,
+                                'needs_name':needs_name, 'new_unknown_count':sum(needs_name.values()),
                                 'captured_at':{key:'2026-12-15T08:00:00Z' for key in objects}})
         elif path.startswith('fridges/unknown-objects?photo='):
             route.fulfill(json={'url':inline_crop if path.endswith('crop1') else image_url})
@@ -3219,7 +3496,7 @@ def test_unknown_fridge_popup_delays_and_registers_each_object(live, browser_pag
     expect(pager.get_by_text('2 / 2')).to_be_visible()
     pager.get_by_role('button', name='이전').click()
     expect(card.get_by_role('img')).to_have_count(3)
-    card.get_by_role('button',name='삭제',exact=True).last.click()
+    card.get_by_role('button',name='삭제',exact=True).first.click()
     page.get_by_role('button',name='목록에서 삭제',exact=True).click()
     expect(notice).to_have_text('확인 대기 목록에서 제외했어요.')
     expect(pager).to_have_count(0)
@@ -3229,7 +3506,7 @@ def test_unknown_fridge_popup_delays_and_registers_each_object(live, browser_pag
         expect(popup.get_by_role('img')).to_be_visible()
         expect(popup.get_by_role('img')).to_have_js_property('naturalWidth', 300 if label == '콩' else 1)
         popup.get_by_label('물건 이름',exact=True).fill(label)
-        popup.get_by_role('spinbutton').fill(quantity)
+        popup.get_by_label('수량', exact=True).fill(quantity)
         popup.get_by_label('단위',exact=True).select_option(unit)
         popup.get_by_role('button',name='등록하기',exact=True).click()
         expect(notice).to_have_text(f'{label} {quantity}{unit} 입고 완료')
@@ -3647,8 +3924,9 @@ def test_menu_voice_recovers_saved_turn_and_processing_confirmation(live, browse
         'request_id':12345,'participant_ids':[3],'status':'no_safe_recommendation','recommendations':[]}))
     open_recommend(page,base,from_home=True)
     mic=page.get_by_role('button',name='음성 서비스',exact=True)
-    mic.click()
     for _ in range(2):
+        expect(mic).to_have_attribute('aria-pressed','false')
+        mic.click()
         expect(mic).to_have_attribute('title','듣는 중 · 중지')
         page.evaluate('''() => {window.testCookingVoice.speaking=true;
           setTimeout(()=>{window.testCookingVoice.speaking=false;},180);}''')
@@ -3846,18 +4124,27 @@ def test_bottom_voice_reuses_menu_capture_shows_reply_and_stops(live,browser_pag
     expect(mic.locator('.icon-mic')).to_be_hidden()
     expect(page.locator('#voice-nav-reply .kini-chat-user')).to_contain_text('두부로 바꿔줘')
     expect(page.locator('#voice-nav-reply')).to_contain_text('합성 음성 응답')
-    page.evaluate('window.testCookingVoice.finishPlayback()')
+    assert page.evaluate('testCookingVoice.stopped') == 1
+    # A single tap cuts the answer short and starts exactly one new capture.
+    mic.click()
     expect(phase).to_have_text('듣는 중')
-    expect(mic.locator('.icon-mic')).to_be_visible()
-    mic.click();expect(mic).to_have_attribute('aria-pressed','false')
+    assert page.evaluate('[testCookingVoice.playing,testCookingVoice.opened]') == [0,2]
+    page.evaluate('window.testCookingVoice.speaking=true;setTimeout(()=>window.testCookingVoice.speaking=false,180)')
+    expect(phase).to_have_text('말하는 중')
+    page.evaluate('window.testCookingVoice.finishPlayback()')
+    expect(mic).to_have_attribute('aria-pressed','false')
     expect(phase).to_be_hidden()
-    expect(page.locator('#voice-nav-reply .kini-chat')).to_be_empty()
-    assert page.evaluate('window.testCookingVoice.stopped')==1
+    expect(page.locator('#voice-nav-reply')).to_be_hidden()
+    page.evaluate("""() => {
+        window.dispatchEvent(new Event('online'));
+        navigator.mediaDevices.dispatchEvent(new Event('devicechange'));
+    }""")
+    assert page.evaluate('[testCookingVoice.opened,testCookingVoice.stopped]') == [2,2]
     mic.click();expect(mic).to_have_attribute('title', '듣는 중 · 중지')
     page.locator('[data-view-link=inventory]:visible').click()
     expect(mic).to_have_attribute('aria-pressed','false')
     expect(page.locator('#voice-nav-reply')).to_be_hidden()
-    assert page.evaluate('window.testCookingVoice.stopped')==2
+    assert page.evaluate('window.testCookingVoice.stopped')==3
 
 
 def test_bottom_voice_consent_denial_never_opens_microphone(live,browser_page):

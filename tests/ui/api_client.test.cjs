@@ -161,7 +161,7 @@ test('one cooking utterance updates the draft before speech and never crosses se
   await assert.rejects(api.cookingVoiceTurn({...packet,onTranscript:()=>{api.state.cooking={id:8,request_id:11};}}));
   controller.abort();
   await assert.rejects(reply.synthesize(reply.answer),{name:'AbortError'});
-  assert.equal(calls.filter(c=>c.path.endsWith('/dialogue')).length,1);
+  assert.deepEqual(calls.filter(c=>c.path.endsWith('/dialogue')).map(c=>c.body.action),['start','utterance']);
   assert.equal(calls.filter(c=>c.path.endsWith('/speech')).length,1);
 });
 
@@ -335,6 +335,22 @@ function identity(path) {
   if (path === "/api/households/1") return response({id:1,members:[{id:3}]});
 }
 
+test('background recommendation preparation only sends selected IDs and preserves the session on failure', async () => {
+  const {api,calls}=client(path => identity(path) || response({error:'unavailable'},401),
+    {KINI_DB_CONTRACT:'lg_kini_v2',KINI_PREPARE_RECOMMENDATIONS:true});
+  await api.login('synthetic','synthetic-password',1);
+  const session=api.state.session;
+  await api.prepareRecommendation();
+  api.selectMembers([3]);
+  await api.prepareRecommendation();
+  const requests=calls.filter(call => call.path==='/api/recommendations/prepare');
+  assert.equal(requests.length,1);
+  assert.deepEqual(requests[0].body,{household_id:1,participant_ids:[3]});
+  assert.equal(api.state.session,session);
+  assert.deepEqual([...api.state.selected],[3]);
+  assert(!calls.some(call=>call.path==='/api/recommendations'));
+});
+
 test('cooking questions use transient dialogue state and clear it on logout', async () => {
   let turns=0;
   const {api,calls}=client((path,options) => {
@@ -405,6 +421,27 @@ test('purchase, daily needs and inventory questions use the household token and 
   assert.equal(api.state.purchases,null);
   assert.equal(api.state.purchasesStatus,"idle");
   assert.equal(api.state.dailyNeeds,null);
+});
+
+test('inventory voice transcribes, reads current household stock and speaks without a recommendation', async () => {
+  const {api,calls}=client(path => {
+    if (identity(path)) return identity(path);
+    if (path==='/api/recommendations/transcribe?scope=inventory') return response({scope:'inventory',transcript:'두부 남아 있어?'});
+    if (path==='/api/inventory/questions') return response({household_id:1,answer:'두부 2개 남아 있어요.'});
+    if (path==='/api/recommendations/speech') return response({scope:'inventory',mime_type:'audio/wav',audio_base64:'d2F2ZQ=='});
+    return response({});
+  }, {KINI_DB_CONTRACT:'lg_kini_v2'});
+  await api.login('synthetic','synthetic-password',1);
+  const signal = new AbortController().signal;
+  const transcripts = [];
+  const reply = await api.inventoryByVoice({recording:new Blob(['audio']),signal,onTranscript:text=>transcripts.push(text)});
+  assert.deepEqual(transcripts,['두부 남아 있어?']);
+  assert.equal(reply.answer,'두부 2개 남아 있어요.');
+  await reply.synthesize(reply.speechTexts[0]);
+  assert.deepEqual(calls.find(call=>call.path==='/api/inventory/questions').body,{question:'두부 남아 있어?'});
+  assert.deepEqual(calls.at(-1).body,{scope:'inventory',text:'두부 2개 남아 있어요.'});
+  assert.equal(calls.at(-1).headers.Authorization,'Bearer synthetic-token');
+  assert(!calls.some(call=>call.path==='/api/recommendations'));
 });
 
 test('purchase refresh clears stale results on failure and rejects replies after logout', async () => {
@@ -1206,6 +1243,30 @@ test('first text automatically starts storage and voice shares the server revisi
   assert.equal(calls.some(call=>call.path==='/api/recommendations/refine'),false);
 });
 
+for (const mismatch of [null, 'request', 'family']) {
+test('stored confirmation reuses the published menu only for the same request and family: '+mismatch,async()=>{
+  const {api,calls,second}=await storedDialogueClient({
+    turnResponse:(body,value)=>body.action==='confirm' ? response({...value,recommendation:{
+      request_id:mismatch==='request' ? api.state.result.request_id : value.result_request_id,
+      participant_ids:mismatch==='family' ? ['other'] : value.conditions.participant_ids,
+      status:'recommendations_available',recommendations:[{catalog_recipe_id:'recipe:inline',name:'새 메뉴'}],
+    }}) : null,
+  });
+  await api.startRecommendationConversation();
+  await api.refineRecommendation('20분으로 해줘');
+  const previous=api.state.result;
+  if (mismatch) {
+    await assert.rejects(api.confirmRecommendationConversation(),error=>error.status===409);
+    assert.equal(api.state.result,previous);
+  } else {
+    await api.confirmRecommendationConversation();
+    assert.equal(api.state.result.request_id,second);
+    assert.equal(api.state.result.recommendations[0].catalog_recipe_id,'recipe:inline');
+  }
+  assert.equal(calls.filter(c=>c.path==='/api/recommendations/'+second).length,0);
+});
+}
+
 test('a lost stored turn is recovered before the next condition without repeating inference',async()=>{
   const {api,calls}=await storedDialogueClient({lose:true});
   await api.startRecommendationConversation();
@@ -1567,6 +1628,29 @@ test('pre-cooking research preserves conditions and displays only validated mate
   assert.equal(calls.at(-1).body.confirmation_token,'confirmed');
   const instructions=await api.recipeInstructions(2);
   assert.deepEqual(Array.from(instructions.steps),['replacement step']);
+});
+
+test('the prepared review belongs to this cooking session and does not resume an unused microphone', async()=>{
+  for(const id of ['current', 'other']){
+    const seed={cooking_session_id:id,context_version:'a'.repeat(64),capture:{phase:'cooking',changes:[]}};
+    const {api,calls}=client((path,options)=>{
+      if(identity(path))return identity(path);
+      if(path==='/api/cooking-sessions')return response({id:'current',request_id:11,status:'active',initial_dialogue:seed});
+      if(path.endsWith('/dialogue'))return response({state:seed,answer:'',audio:{listen:true}});
+      throw Error(path);
+    },{KINI_DB_CONTRACT:'lg_kini_v2'});
+    await api.login('synthetic','synthetic-password',1);
+    api.state.result=structuredClone(success);api.state.picked=2;
+    await api.startCooking(2,true,{},{preparation:{confirmed:true}});
+    assert.equal(api.state.cookingDialogue,id==='current'?seed:null);
+    assert.equal(calls.filter(c=>c.path.endsWith('/dialogue')).length,0);
+    if(id==='current'){
+      const packet={action:'start',signal:new AbortController().signal};
+      await api.cookingVoiceTurn(packet);
+      await api.cookingVoiceTurn(packet);
+      assert.deepEqual(calls.filter(c=>c.path.endsWith('/dialogue')).map(c=>c.body.action),['start','resume']);
+    }
+  }
 });
 
 test('merged cooking start keeps entered weights and confirmation tokens in separate requests',async()=>{

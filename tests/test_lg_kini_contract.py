@@ -63,6 +63,35 @@ def test_inventory_photos_use_only_owned_current_same_slot_crops(http, db, monke
     assert len(calls)==1
 
 
+def test_unknown_fridge_name_prompt_requires_explicit_boolean_from_vision(http, db):
+    client, headers = http
+    url = '/api/fridges/unknown-objects'
+    db.execute('CREATE TABLE kini_private.fridges(id TEXT, account_id TEXT, latest_objects TEXT)')
+    frame = {'capture_id': 'c1', 'new_unknown_count': 1, 'objects': [
+        {'object_id': 'legacy', 'name': 'Unknown', 'change': 'added'},
+        {'object_id': 'no-flag', 'unknown': True, 'is_new': True},
+        {'object_id': 'string', 'unknown': True, 'needs_name': 'true'},
+        {'object_id': 'number', 'unknown': True, 'needs_name': 1},
+        {'object_id': 'known', 'unknown': False, 'name': '콩', 'is_new': True, 'needs_name': False},
+        {'object_id': 'gone', 'unknown': True, 'change': 'removed', 'needs_name': True},
+        {'object_id': 'fresh', 'unknown': True, 'track_id': 7, 'is_new': True, 'needs_name': True},
+    ]}
+    db.execute('INSERT INTO kini_private.fridges VALUES (?,?,?)', ('F000001', ACCOUNT, json.dumps(frame)))
+    result = client.get(url, headers=headers).json
+    assert len(result['objects']) == 5
+    assert [result['needs_name'][k] for k in result['objects']] == [False, False, False, False, True]
+    assert result['new_unknown_count'] == 1
+
+    # The same track has a new capture key. A stale total must not trigger the prompt.
+    frame.update(capture_id='c2', objects=[
+        {'object_id': 'moved', 'unknown': True, 'change': 'moved', 'track_id': 7,
+         'is_new': False, 'needs_name': False}])
+    db.execute('UPDATE kini_private.fridges SET latest_objects=?', (json.dumps(frame),))
+    moved = client.get(url, headers=headers).json
+    assert moved['needs_name'] == {moved['objects'][0]: False}
+    assert moved['new_unknown_count'] == 0
+
+
 @pytest.mark.parametrize(('label', 'matched_id'), [
     ('콩', 'ingredient:bean'), ('우리집 순대, 매운맛', None), ('콩 (화장품)', None),
 ])
@@ -88,6 +117,8 @@ def test_unknown_fridge_objects_scoped_photo_and_single_registration(http, db, m
     result = client.get(url,headers=headers)
     assert result.headers['Cache-Control'] == 'no-store'
     first, second = result.json['objects']
+    assert result.json['needs_name'] == {first: False, second: False}
+    assert result.json['new_unknown_count'] == 0
     assert not signed
     assert client.get(url+'?photo='+first,headers=headers).json == {'url':'signed'}
     assert client.get(url+'?photo='+second,headers=headers).status_code == 503
@@ -140,7 +171,7 @@ def test_unknown_fridge_shared_queue_survives_capture_and_is_consumed_once(http,
     for field in ('fridge_id','loc_x','loc_y'):
         db.execute(f'ALTER TABLE kini_private.inventory_items ADD COLUMN {field} TEXT')
     frame = {'capture_id':'c1','captured_at':'2026-12-15T10:00:00Z','objects':[
-        {'unknown':True, 'object_id':i, 'image':'data:image/jpeg;base64,/9j/dGVzdP/Z'} for i in range(3)]}
+        {'unknown':True, 'object_id':i, 'needs_name':True, 'image':'data:image/jpeg;base64,/9j/dGVzdP/Z'} for i in range(3)]}
     db.execute('INSERT INTO kini_private.fridges(id,account_id,latest_objects) VALUES (?,?,?)',
                ('F000001', ACCOUNT, json.dumps(frame)))
     db.execute('INSERT INTO kini_private.fridges(id,account_id,latest_objects) VALUES (?,?,?)',
@@ -150,6 +181,7 @@ def test_unknown_fridge_shared_queue_survives_capture_and_is_consumed_once(http,
     def post(key, **fields):
         return client.post(url, headers=headers,json={'object_id':key,**fields})
     a, b, c = listing()['objects']
+    assert listing()['new_unknown_count'] == 3
     assert post(a,action='defer').status_code == 503
     monkeypatch.setattr(photos,'shared_queue',lambda repo: True)
     monkeypatch.setattr(photos,'storage_config',lambda: ('https://synthetic.supabase.co',{}))
@@ -165,8 +197,11 @@ def test_unknown_fridge_shared_queue_survives_capture_and_is_consumed_once(http,
     for key in (a,a,b):
         assert post(key,action='defer').status_code == 200
     assert len(uploaded)==2
+    assert listing()['needs_name'] == {a: False, b: False, c: True}
+    assert listing()['new_unknown_count'] == 1
     assert post(c,action='dismiss').status_code == 200
     assert c not in listing()['objects']
+    assert listing()['new_unknown_count'] == 0
     assert not deleted
     assert db.execute('SELECT pending_objects FROM kini_private.fridges WHERE account_id=?',(OTHER,)).fetchone()[0]=='{}'
     db.execute('UPDATE kini_private.fridges SET latest_objects=NULL WHERE account_id=?',(ACCOUNT,))
@@ -696,6 +731,55 @@ def test_cold_storage_requires_positive_unexpired_verified_stock(
             'weight_info':weight_info,'expires_on':expires_on}]
     assert stock_for(repo.recipes()[0],stock,1,today=date(2026,12,8),
                      storage_catalog=repo.ingredients())['status']==expected
+
+
+@pytest.mark.parametrize('unit', ['개', '알'])
+def test_reference_egg_stock_matches_servings_and_rechecks_current_balance(db, http, unit):
+    from app.services.lg_kini_recommendations import verified_grams
+
+    db.execute("UPDATE public.ingredients SET id='ingredient:egg', name='달걀', storage_type='refrigerated'")
+    db.execute("UPDATE public.recipes SET id='recipe:eggs', name='달걀찜', ingredients=?, ingredients_text='달걀 200g'",
+               (json.dumps([{'식자재ID':'ingredient:egg','이름':'달걀','중량_g':200,'연결상태':'이름 일치'}]),))
+    db.execute('CREATE TABLE public.ingredient_conversions(ingredient_id TEXT, basis_quantity REAL, grams REAL, unit_name TEXT, source_payload TEXT)')
+    db.execute("INSERT INTO public.ingredient_conversions VALUES ('ingredient:egg',1,50,'개',NULL)")
+    lot = purchase_lot(db, 'ingredient:egg', quantity=4, unit=unit)
+    db.execute("UPDATE kini_private.inventory_items SET name='달걀' WHERE id=?", (lot,))
+    second = str(uuid4())
+    db.execute("INSERT INTO kini_private.members(id,account_id,name,age) VALUES (?,?,'Second',40)", (second,ACCOUNT))
+    req = request_conditions(participant_ids=[PERSON,second], purchase_allowed=False, required_ingredients=['달걀'])
+    repo = Repository(db,ACCOUNT)
+    item, = repo.inventory()
+    assert item['quantity_g'] == 200 and verified_grams(item) is None
+    result = recommend(repo,req,ranker=rules)
+    assert [r['stock_status'] for r in result['recommendations']] == ['complete']
+    client, headers = http
+    listing = client.get('/api/data/inventory/recipes',headers=headers).json
+    assert listing['ready'][0]['matched'] == [{'name':'달걀','needed_g':100}]
+
+    db.execute('UPDATE kini_private.inventory_items SET quantity=3 WHERE id=?', (lot,))
+    checked = recommend(repo,req,ranker=rules,only_recipe_id='recipe:eggs',revalidate_only=True)
+    assert not checked['recommendations'] and '구매 불가' in checked['excluded'][0]['reasons'][0]
+    assert stock_for(repo.recipes()[0],repo.inventory(),2)['missing'] == [
+        {'ingredient_id':'ingredient:egg','missing_g':50}]
+    assert recommend(repo,{**req,'participant_ids':[PERSON]},ranker=rules)['recommendations']
+    db.execute("INSERT INTO public.ingredient_conversions VALUES ('ingredient:egg',1,60,'개',NULL)")
+    assert stock_for(repo.recipes()[0],repo.inventory(),1)['status'] == 'purchase_required'
+
+
+def test_menu_stock_prefers_confirmed_weight_and_rejects_unusable_references(db):
+    recipe = {'servings':1,'ingredients':[{'ingredient_id':'ingredient:tofu','quantity_g':300}]}
+    lot = purchase_lot(db, 'ingredient:tofu', quantity=1, unit='팩')
+    db.execute("UPDATE kini_private.inventory_items SET name='두부' WHERE id=?", (lot,))
+    repo = Repository(db,ACCOUNT)
+    assert stock_for(recipe,repo.inventory(),1)['status'] == 'complete'
+    capacity = {'amount':250,'unit':'g','per_unit':'팩','source':'package_label','confirmed':True}
+    db.execute('UPDATE kini_private.inventory_items SET weight_info=? WHERE id=?',
+               (json.dumps({'package_capacity':capacity}),lot))
+    assert stock_for(recipe,repo.inventory(),1)['missing'] == [{'ingredient_id':'ingredient:tofu','missing_g':50}]
+    db.execute("UPDATE kini_private.inventory_items SET weight_info='{}', expires_on='2026-12-01' WHERE id=?", (lot,))
+    assert stock_for(recipe,repo.inventory(),1,today=date(2026,12,2))['status'] == 'purchase_required'
+    db.execute("UPDATE kini_private.inventory_items SET expires_on=NULL, unit='봉' WHERE id=?", (lot,))
+    assert stock_for(recipe,repo.inventory(),1)['status'] == 'purchase_required'
 
 
 @pytest.mark.parametrize('storage_type',['refrigerated','frozen'])
@@ -1254,6 +1338,72 @@ def test_inventory_join_matches_supplied_catalog_including_unmatched_lots(db):
     assert all(not any(key.startswith('catalog_') for key in row) for row in repo.inventory())
 
 
+def test_inventory_questions_read_current_household_lots(http, db, monkeypatch):
+    from datetime import date
+    from app.services import inventory_questions
+
+    client, headers = http
+    monkeypatch.setattr(inventory_questions, 'kst_today', lambda: date(2026, 12, 21))
+    own = purchase_lot(db, quantity=2, unit='개')
+    other = purchase_lot(db, quantity=99, account=OTHER)
+    empty = purchase_lot(db, quantity=0)
+    db.execute("UPDATE kini_private.inventory_items SET name='달걀', received_at='2026-12-18T20:00:00+09:00', expires_on='2026-12-23' WHERE id=?", (own,))
+    db.execute("UPDATE kini_private.inventory_items SET name='달걀' WHERE id IN (?,?)", (other, empty))
+    endpoint = '/api/inventory/questions'
+    assert client.post(endpoint, json={'question':'계란 남아 있어?'}, headers={'Authorization':'Bearer invalid'}).status_code == 401
+    result = client.post(endpoint, json={'question':'계란 남아 있어?'}, headers=headers)
+    assert result.status_code == 200 and result.headers['Cache-Control'] == 'no-store'
+    assert result.json['household_id'] == ACCOUNT
+    assert [i['id'] for i in result.json['selected_items']] == [own]
+    assert result.json['selected_items'][0]['storage_days'] == 3
+    assert result.json['selected_items'][0]['expiry_days'] == 2
+    assert '2개' in result.json['answer'] and '99' not in result.json['answer']
+    for question in ('달걀말이 남아 있어?', '두부 남아 있어?', '두부 재고 목록'):
+        missing = client.post(endpoint, json={'question':question}, headers=headers).json
+        assert not missing['selected_items'] and '확인되지' in missing['answer']
+    listed = client.post(endpoint, json={'question':'냉장고에 뭐 있어?'}, headers=headers).json
+    assert len(listed['selected_items']) == 1
+    assert '섭취 안전을 판단할 수 없' in client.post(endpoint, json={'question':'달걀 먹어도 될까?'}, headers=headers).json['answer']
+    assert client.post(endpoint, json={'question':' '}, headers=headers).status_code == 400
+
+
+def test_inventory_voice_scope_does_not_require_a_recommendation(http):
+    client, headers = http
+    client.application.config.update(B_STT_TRANSCRIBER=lambda _: '두부 남아 있어?',
+                                     B_TTS_SYNTHESIZER=lambda _: b'wave')
+    path = '/api/recommendations/transcribe?scope=inventory'
+    result = client.post(path, data=b'audio', content_type='audio/wav', headers=headers)
+    assert result.status_code == 200 and result.json == {'scope':'inventory', 'transcript':'두부 남아 있어?'}
+    result = client.post('/api/recommendations/speech', json={'scope':'inventory', 'text':'두부가 있어요.'}, headers=headers)
+    assert result.status_code == 200 and result.json['scope'] == 'inventory'
+    assert client.post(path + '&request_id=invalid', data=b'audio', content_type='audio/wav', headers=headers).status_code == 400
+    assert client.post(path, data=b'audio', content_type='audio/wav', headers={'Authorization':'Bearer invalid'}).status_code == 401
+
+
+def test_inventory_voice_rounds_only_displayed_quantities():
+    from app.services.inventory_questions import answer_inventory_question
+
+    lots = [
+        {'id':'tofu-1', 'name':'두부', 'quantity':0.416666666667, 'unit':'팩',
+         'quantity_g':125.0, 'mass_basis_source':'tofu_pack_default'},
+        {'id':'tofu-2', 'name':'두부', 'quantity':0.0049, 'unit':'팩', 'quantity_g':1.47},
+        {'id':'egg-1', 'name':'달걀', 'quantity':2.0, 'unit':'개', 'quantity_g':100.0},
+    ]
+    result = answer_inventory_question('두부 남아 있어?', lots)
+    assert '두부 약 0.42팩 남아 있어요' in result['answer']
+    assert '약 0.42팩(약 125g)' in result['answer']
+    assert '0.01팩 미만(1.47g)' in result['answer']
+    assert '0.416666666667' not in result['answer']
+    assert [item['quantity'] for item in result['selected_items']] == [0.416666666667, 0.0049]
+    assert [item['quantity_g'] for item in result['selected_items']] == [125.0, 1.47]
+    listed = answer_inventory_question('냉장고에 뭐 있어?', lots)
+    assert '두부 약 0.42팩' in listed['answer'] and '달걀 2개' in listed['answer']
+    assert '0.416666666667' not in listed['answer']
+    # Two small lots are summed before display rounding; neither is treated as zero.
+    tiny = [dict(lots[1], id='tiny-1'), dict(lots[1], id='tiny-2')]
+    assert '두부 0.01팩 미만' in answer_inventory_question('냉장고에 뭐 있어?', tiny)['answer']
+
+
 @pytest.mark.parametrize(('nutrition', 'shown'), [({},False), ({'energy_kcal':None},False), ({'energy_kcal':0},True)])
 def test_inventory_nutrition_status_distinguishes_zero_from_missing(http, db, nutrition, shown):
     client, headers = http
@@ -1420,11 +1570,13 @@ def test_recommendation_reads_only_needed_ingredient_fields_once_per_pass(http, 
         db.connection.set_trace_callback(None)
     assert response.status_code == 201 and response.json['recommendations'], response.json
     catalog_queries = [query for query in queries if 'FROM public.ingredients' in query]
-    # Initial ranking and fresh validation each use one catalog read.
-    assert catalog_queries == [
-        'SELECT id,name,category,nutrition,storage_type FROM public.ingredients '
-        "WHERE id IN ('ingredient:bean') ORDER BY id",
-    ] * 2
+    # Only the fresh pass also projects a boolean for the product-label reminder.
+    ranking, fresh = catalog_queries
+    fields = 'SELECT id,name,category,nutrition,storage_type'
+    source = " FROM public.ingredients WHERE id IN ('ingredient:bean') ORDER BY id"
+    assert ranking == fields + source
+    assert fresh.startswith(fields + ',') and fresh.endswith(' AS label_check' + source)
+    assert 'image' not in fresh and ',details,' not in fresh
 
 
 def test_logout_invalidates_previous_bearer(http):
@@ -1765,6 +1917,7 @@ def test_only_confirmed_cooking_records_can_be_rated(http, db, monkeypatch, loca
     client, headers = http
     if local:
         from contextlib import contextmanager
+        from app.lg_kini import api as preview_routes  # Register inventory routes before Flask freezes the blueprint.
         from app.services import lg_kini_preview_api as preview, postgres_repository
 
         @contextmanager
@@ -1776,7 +1929,7 @@ def test_only_confirmed_cooking_records_can_be_rated(http, db, monkeypatch, loca
         monkeypatch.setattr(preview, 'account_for_token', lambda connection, token: ({'id': ACCOUNT}, None))
         monkeypatch.setattr(postgres_repository, 'PostgresConnection', lambda connection: connection)
         app = Flask('test_local_feedback')
-        app.register_blueprint(preview.api)
+        app.register_blueprint(preview_routes)
 
         @app.errorhandler(preview.ScopeError)
         def preview_error(error):

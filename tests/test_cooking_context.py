@@ -30,6 +30,37 @@ def turn(ctx, previous=None, text='', action='utterance', interpret=None):
         state=previous['state'] if previous else None),interpret_capture=interpret)
 
 
+@pytest.mark.parametrize('reply', ['60g', '60그램이야', '육십 그램이요', '60g 넣었어', '60g을 추가했어요.'])
+def test_cooking_quantity_reply_fills_the_last_missing_add_once(context, reply):
+    context['ingredients'].append({'ingredient_id':5, 'name':'삼겹살'})
+    r = turn(context, turn(context), '삼겹살 60 추가해줘')
+    change, = r['state']['capture']['changes']
+    assert change['quantity'] is None and change['unit'] is None
+    assert '단위' in r['answer']
+    r = turn(context, r, reply, interpret=lambda *_: pytest.fail('No model needed for an amount'))
+    change, = r['state']['capture']['changes']
+    assert (change['ingredient_id'], change['operation'], change['quantity'], change['unit']) == (5, 'add', 60, 'g')
+    assert '삼겹살' in r['answer'] and '60g' in r['answer']
+    assert not r['state']['capture']['unresolved_ingredient']
+    assert turn(context, r, '80g')['state']['capture'] == r['state']['capture']
+
+
+@pytest.mark.parametrize('other', ['설탕 더 넣었어', '없는재료 넣었어', '설탕은 언제 넣어?', '소금 빼줘'])
+def test_bare_quantity_does_not_guess_across_topics_or_unresolved_changes(context, other):
+    r = turn(context, turn(context), '소금 더 넣었어')
+    r = turn(context, r, other)
+    assert turn(context, r, '60g')['state']['capture'] == r['state']['capture']
+
+
+def test_cooking_quantity_needs_unit_and_preserves_member_and_planned_use(context):
+    r = turn(context, turn(context), '민수 것에는 소금 추가할게')
+    r = turn(context, r, '3')
+    assert '단위' in r['answer'] and r['state']['capture']['changes'][0]['quantity'] is None
+    assert turn(context, r, '3g 넣어도 돼?')['state']['capture'] == r['state']['capture']
+    change, = turn(context, r, '3g')['state']['capture']['changes']
+    assert change['member_id'] == 9 and change['planned'] and change['quantity'] == 3
+
+
 def test_bare_quantity_answers_one_question_at_a_time_and_does_not_overwrite_later(context):
     r=turn(context)
     r=turn(context,r,'소금 더 넣었어')
@@ -131,6 +162,78 @@ def test_reviewed_egg_alias_does_not_merge_two_catalog_ids(context):
     duplicate['ingredients'].append({'ingredient_id':5,'name':'계란','aliases':['계란']})
     r=turn(duplicate,turn(duplicate),'계란 두 알 넣었어')
     assert r['state']['capture']['changes'][0]['ingredient_id']==5
+
+
+@pytest.mark.parametrize('spoken,expected', [
+    ('소세지','소시지'), ('쏘세지','소시지'), ('비엔나 소세지','비엔나소시지'),
+    ('닭가슴살소세지','닭가슴살소시지'), ('닭가슴살 소세지','닭가슴살소시지'),
+    ('후랑크 소세지','프랑크소시지'), ('프랑크소세지','프랑크소시지'),
+    ('올리브 오일','올리브유'), ('감자전분가루','감자전분'), ('케찹','케첩'),
+    ('돈까스 소스','돈가스소스'), ('마요네스','마요네즈'), ('브로컬리','브로콜리'),
+])
+def test_reviewed_food_spellings_prefer_the_whole_product(context, spoken, expected):
+    names = {'소시지','닭가슴살','비엔나소시지','프랑크소시지','닭가슴살소시지','돈가스','소스',expected}
+    context['ingredients'] += [{'ingredient_id':'food:'+s, 'name':s} for s in names]
+    context['public_spellings'] = lambda name: pytest.fail('known alias must stay local')
+    result = turn(context,turn(context),spoken+' 50g 넣을게')
+    change, = result['state']['capture']['changes']
+    assert change['ingredient_id'] == 'food:'+expected
+    assert (change['quantity'],change['unit'],change['planned']) == (50,'g',True)
+    assert expected in result['answer']
+
+
+def test_spelling_collision_compounds_and_allergies(context):
+    context['ingredients'].append({'ingredient_id':5,'name':'소시지'})
+    context['blocked_ids'].append(5)
+    assert turn(context,turn(context),'소세지 50g 추가해줘')['reason_code']=='safety_confirmation_required'
+    assert not turn(context,turn(context),'소세지빵 50g 추가해줘')['state']['capture']['changes']
+    context['ingredients'].append({'ingredient_id':6,'name':'소세지'})
+    assert turn(context,turn(context),'소세지 50g 추가해줘')['state']['capture']['changes'][0]['ingredient_id']==6
+
+
+def test_public_spelling_lookup_is_local_match_only_and_rechecks_safety(context,monkeypatch):
+    from app.services.ai.runtime_inspector import OllamaPrivacyInspector
+    from app.services.ai.langchain_ranker import LangChainRanker
+    for key,value in [('KINI_B_AI_MODE','real'),('KINI_B_EXTERNAL_APPROVED','1'),
+                      ('KINI_RECOMMENDATION_DIALOGUE_PROVIDER','openai'),('OLLAMA_MODEL','fixture')]:
+        monkeypatch.setenv(key,value)
+    checked, sent = [], []
+    def invoke(self, payload, output_model, instructions, **options):
+        sent.append(payload)
+        assert options['timeout_seconds'] <= 4
+        return {'spellings':['파프리커']}, {}
+    monkeypatch.setattr(LangChainRanker,'_invoke',invoke)
+    monkeypatch.setattr(OllamaPrivacyInspector,'inspect',lambda self,data: checked.append(data) or True)
+    context['ingredients'].extend([{'ingredient_id':5,'name':'파프리카'}, {'ingredient_id':6,'name':'파'}])
+    context['public_spellings'] = ai.public_spellings
+    start = turn(context)
+    for phrase in ['파프리커 50g 넣어도 돼?', '파프리커 50g 넣지 마', '민수 파프리커 50g 추가해줘']:
+        assert not turn(context,start,phrase)['state']['capture']['changes']
+    assert not sent
+    phrase = '파프리커 50g 추가했어'
+    change, = turn(context,start,phrase)['state']['capture']['changes']
+    assert (change['ingredient_id'],change['operation'],change['quantity']) == (5,'add',50)
+    assert checked == sent == [{'ingredient':'파프리카'}]
+    assert 'aliases' not in context['ingredients'][-2]
+    context['blocked_ids'].append(5)
+    assert turn(context,start,phrase)['reason_code']=='safety_confirmation_required'
+    context['blocked_ids'].remove(5)
+    monkeypatch.setattr(OllamaPrivacyInspector,'inspect',lambda self,data:False)
+    assert not turn(context,start,phrase)['state']['capture']['changes']
+    assert len(sent)==2
+    monkeypatch.setattr(OllamaPrivacyInspector,'inspect',lambda self,data:True)
+    def timeout(*args,**kwargs):
+        raise TimeoutError()
+    monkeypatch.setattr(LangChainRanker,'_invoke',timeout)
+    assert turn(context,start,phrase)['reason_code']=='ingredient_required'
+    monkeypatch.setenv('KINI_B_AI_MODE','rules-only')
+    monkeypatch.setattr(LangChainRanker,'_invoke',lambda *a,**kw:pytest.fail('disabled model'))
+    assert not turn(context,start,phrase)['state']['capture']['changes']
+    context['ingredients'].append({'ingredient_id':7,'name':'파프리코'})
+    context['public_spellings']=lambda name:pytest.fail('ambiguous name')
+    ambiguous=turn(context,start,phrase)
+    assert not ambiguous['state']['capture']['changes']
+    assert '파프리카' in ambiguous['answer'] and '파프리코' in ambiguous['answer']
 
 
 def test_memory_is_bounded_and_cleared_on_confirmation_and_end(context):
